@@ -1,17 +1,11 @@
 name: test
 
+# One job, named `ci-ok`: one VM boot and one checkout. No `edited` or `push`
+# trigger, and no `paths-ignore`, so docs-only PRs still report a green check.
 on:
-  push:
-    branches: [main]
-    paths-ignore:
-      - '**.md'
-      - LICENSE
-      - .gitignore
   pull_request:
-    paths-ignore:
-      - '**.md'
-      - LICENSE
-      - .gitignore
+    types: [opened, reopened, synchronize, ready_for_review]
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -21,13 +15,57 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  actionlint:
+  ci-ok:
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+      # Bots such as Dependabot write their own bodies.
+      - name: PR body follows the pr skill
+        if: github.event_name == 'pull_request' && github.event.pull_request.user.type != 'Bot'
+        env:
+          PR_BODY: ${{ github.event.pull_request.body }}
+        run: |
+          python3 - <<'PY'
+          import os, re, sys
+
+          body = (os.environ.get("PR_BODY") or "").replace("\r\n", "\n")
+          errors = []
+          # Headings inside fenced blocks do not count.
+          text = re.sub(r"(?ms)^(```|~~~).*?^\1[^\n]*$", lambda m: re.sub(r"(?m)^#", " ", m.group(0)), body)
+          headings = re.findall(r"(?m)^## +(.+?)\s*$", text)
+          wanted = ["Summary", "Evidence", "Merge Danger"]
+          if [h for h in headings if h in wanted] != wanted:
+              errors.append("Use the headings ## Summary, ## Evidence, ## Merge Danger, once each and in that order.")
+          if not body.lstrip().startswith("## Summary"):
+              errors.append("Start the body at ## Summary, with no preamble.")
+
+          def section(name):
+              match = re.search(rf"(?ms)^## +{re.escape(name)}\s*$(.*?)(?=^## |\Z)", text)
+              return match.group(1) if match else ""
+
+          if not re.search(r"(?m)^(```|~~~)", section("Summary")) and "![" not in section("Summary"):
+              errors.append("Summary needs a visual: a fenced diagram, tree, diff, or code block.")
+          evidence = section("Evidence")
+          for label in ("Before", "After"):
+              if not re.search(rf"\*\*{label}:\*\* *\S", evidence):
+                  errors.append(f"Evidence needs a filled **{label}:** line.")
+          danger = section("Merge Danger")
+          if not re.search(r"\*\*Door:\*\* *(one|two)-way\b", danger, re.I):
+              errors.append("Merge Danger needs **Door:** one-way or two-way.")
+          if not re.search(r"\*\*Blast Radius:\*\* *\S", danger):
+              errors.append("Merge Danger needs a filled **Blast Radius:** line.")
+          placeholders = re.findall(r"<(?:diagram, diff-sketch, or tree|screenshot/output/[^>]*|one-way or two-way|one-word description|optional:[^>]*)>", body)
+          if placeholders:
+              errors.append("Replace template placeholders: " + ", ".join(sorted(set(placeholders))))
+          for error in errors:
+              print(f"::error title=PR body::{error}")
+          if errors:
+              print("Template: https://github.com/mattpocock/skills/blob/main/skills/engineering/pr/SKILL.md")
+          sys.exit(1 if errors else 0)
+          PY
       - name: Check workflows
         env:
           ACTIONLINT_VERSION: 1.7.12
@@ -40,20 +78,13 @@ jobs:
           echo "$ACTIONLINT_SHA256  $RUNNER_TEMP/$archive" | sha256sum --check
           tar -xzf "$RUNNER_TEMP/$archive" -C "$RUNNER_TEMP" actionlint
           "$RUNNER_TEMP/actionlint" -color
-  test:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    strategy:
-      matrix:
-        python-version: ["3.10", "3.12", "3.13"]
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
+      # The oldest and newest supported Pythons, in this one job.
       - uses: actions/setup-python@v7
         with:
-          python-version: ${{ matrix.python-version }}
-          cache: pip
-          cache-dependency-path: pyproject.toml
-      - run: python -m pip install -e .
-      - run: python -m unittest discover -s tests -v
+          python-version: |
+            3.10
+            3.13
+      - name: Test on the oldest supported Python
+        run: PYTHONPATH=src python3.10 -m unittest discover -s tests -v
+      - name: Test on the newest supported Python
+        run: PYTHONPATH=src python3.13 -m unittest discover -s tests -v
