@@ -1,0 +1,10 @@
+{
+  "_comment": "Ceilings only ratchet down: delete tests, then run scripts/test-budget.py --write.",
+  "max_test_source_ratio": 0.31,
+  "max_test_loc": 303,
+  "banned": {
+    "source_read": 0,
+    "minimum_floor": 0,
+    "mock_count_only": 0
+  }
+}
