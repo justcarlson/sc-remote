@@ -1,0 +1,54 @@
+{
+  "name": "sc-remote",
+  "version": "0.2.3",
+  "description": "A source-aware, syncable SSH fleet CLI for humans and agents",
+  "homepage": "https://github.com/justcarlson/sc-remote",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/justcarlson/sc-remote.git"
+  },
+  "bin": {
+    "sc-remote": "./dist/sc-remote.mjs"
+  },
+  "files": [
+    "dist/sc-remote.mjs",
+    "README.md",
+    "LICENSE",
+    "SECURITY.md"
+  ],
+  "type": "module",
+  "scripts": {
+    "build": "node scripts/build.mts",
+    "typecheck": "tsrs --noEmit --fast",
+    "lint": "oxlint --deny-warnings .",
+    "format": "oxfmt .",
+    "format:check": "oxfmt --check .",
+    "test": "vitest run",
+    "test:spec": "node scripts/check-spec.mts",
+    "check": "pnpm run typecheck && pnpm run lint && pnpm run format:check && pnpm run test && pnpm run test:spec && pnpm run build"
+  },
+  "dependencies": {
+    "@effect/platform-node": "4.2.2",
+    "@xstate/effect": "1.0.0-beta.7",
+    "effect": "4.2.2",
+    "xstate": "6.0.0-beta.15"
+  },
+  "devDependencies": {
+    "@effect/tsgo": "0.80.0",
+    "@effect/vitest": "4.2.2",
+    "@oxlint/plugins": "1.99.0",
+    "@types/node": "24.19.5",
+    "oxfmt": "0.84.0",
+    "oxlint": "1.99.0",
+    "oxlint-tsgolint": "7.1.2000",
+    "rolldown": "1.0.0-rc.15",
+    "tla-ts": "0.0.33",
+    "tsrs": "7.1.0",
+    "typescript": "7.1.2",
+    "vitest": "5.1.2"
+  },
+  "engines": {
+    "node": ">=24.22.0"
+  }
+}

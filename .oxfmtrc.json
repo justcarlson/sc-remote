@@ -1,0 +1,11 @@
+{
+  "ignorePatterns": [
+    "node_modules/",
+    "dist/",
+    ".proof/",
+    ".github/dependabot.yml",
+    "scripts/oxlint-plugin-executor/",
+    "scripts/oxlint-plugin-executor.js",
+    "pnpm-lock.yaml"
+  ]
+}

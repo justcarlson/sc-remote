@@ -78,13 +78,30 @@ jobs:
           echo "$ACTIONLINT_SHA256  $RUNNER_TEMP/$archive" | sha256sum --check
           tar -xzf "$RUNNER_TEMP/$archive" -C "$RUNNER_TEMP" actionlint
           "$RUNNER_TEMP/actionlint" -color
-      # The oldest and newest supported Pythons, in this one job.
-      - uses: actions/setup-python@v7
+      - uses: actions/setup-node@v6
         with:
-          python-version: |
-            3.10
-            3.13
-      - name: Test on the oldest supported Python
-        run: PYTHONPATH=src python3.10 -m unittest discover -s tests -v
-      - name: Test on the newest supported Python
-        run: PYTHONPATH=src python3.13 -m unittest discover -s tests -v
+          node-version: "24"
+      - name: Install pnpm and dependencies
+        run: |
+          npm install --global pnpm@12.31.0
+          pnpm install --frozen-lockfile
+      - name: Typecheck
+        run: pnpm run typecheck
+      - name: Lint
+        run: pnpm run lint
+      - name: Format check
+        run: pnpm run format:check
+      - name: Build single-file bundle
+        run: pnpm run build
+      - name: Offline bundle smoke test
+        run: |
+          tmp="$(mktemp -d)"
+          cp dist/sc-remote.mjs "$tmp/sc-remote.mjs"
+          chmod 0755 "$tmp/sc-remote.mjs"
+          test "$(grep -c '^#!' "$tmp/sc-remote.mjs")" -eq 1
+          (cd / && env -i PATH="/usr/bin:/bin:$(dirname "$(command -v node)")" HOME="" NODE_PATH="" "$tmp/sc-remote.mjs" --version)
+          rm -rf "$tmp"
+      - name: Run tests
+        run: pnpm run test
+      - name: Run TLA+ protocol checks
+        run: pnpm exec node scripts/check-spec.mts --report "$RUNNER_TEMP/spec-report.json"

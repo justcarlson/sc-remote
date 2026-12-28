@@ -1,0 +1,2 @@
+minimumReleaseAgeExclude:
+  - tla-ts@0.0.33

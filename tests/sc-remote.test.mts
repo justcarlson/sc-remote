@@ -1,0 +1,309 @@
+import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { hostname, tmpdir } from "node:os";
+import { join } from "node:path";
+import { spawnSync } from "node:child_process";
+import { assert, describe, it } from "@effect/vitest";
+import { Effect, Exit, Fiber, Ref, Schema } from "effect";
+import { runCli } from "../src/cli.mts";
+import * as D from "../src/domain.mts";
+import { withBackendLock } from "../src/lock.mts";
+import * as P from "../src/paths.mts";
+import { runCaptured } from "../src/process.mts";
+
+const tgt = (alias: string, endpoint = "") => ({
+  alias,
+  endpoint,
+  role: "",
+  platform: "",
+  supports_herdr: false,
+});
+
+const src = (
+  name: string,
+  direct_targets: ReadonlyArray<string>,
+  fallback_bastion = "",
+  alias_mode = "target_endpoint",
+) => ({
+  name,
+  role: "workstation",
+  detect_hostnames: [name],
+  local_target: name,
+  alias_mode,
+  direct_targets,
+  endpoint_overrides: {},
+  fallback_bastion,
+});
+
+const v2 = (): Record<string, unknown> => ({
+  version: 2,
+  targets: [
+    { ...tgt("laptop", "me@laptop.example"), inventory_path: "a.yaml" },
+    { ...tgt("server"), ssh_target: "admin@server.example", inventory_path: "b.yaml" },
+  ],
+  sources: { laptop: src("laptop", ["server"], "", "inventory_ssh_target") },
+});
+
+const setXdg = (b: string): void => {
+  process.env["HOME"] = join(b, "h");
+  process.env["XDG_CONFIG_HOME"] = join(b, "c");
+  process.env["XDG_DATA_HOME"] = join(b, "d");
+  process.env["XDG_STATE_HOME"] = join(b, "s");
+};
+
+const envKeys = ["HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "SC_REMOTE_SOURCE"];
+
+const withEnv = <A, E>(fn: (root: string) => Effect.Effect<A, E>): Effect.Effect<A, E> =>
+  Effect.acquireUseRelease(
+    Effect.tryPromise(() => mkdtemp(join(tmpdir(), "sc-r-"))).pipe(
+      Effect.orDie,
+      Effect.map((root) => {
+        const saved = Object.fromEntries(envKeys.map((k) => [k, process.env[k]]));
+        setXdg(root);
+        process.env["SC_REMOTE_SOURCE"] = "laptop";
+        return { root, saved };
+      }),
+    ),
+    ({ root }) => fn(root),
+    ({ root, saved }) =>
+      Effect.sync(() => {
+        for (const [k, v] of Object.entries(saved)) {
+          if (v === undefined) delete process.env[k];
+          else process.env[k] = v;
+        }
+      }).pipe(
+        Effect.andThen(
+          Effect.tryPromise(() => rm(root, { recursive: true, force: true })).pipe(Effect.ignore),
+        ),
+      ),
+  );
+
+const cli = (...args: ReadonlyArray<string>) =>
+  Effect.gen(function* () {
+    const out: Array<string> = [];
+    const err: Array<string> = [];
+    const code = yield* runCli(args, { stdout: (t) => out.push(t), stderr: (t) => err.push(t) });
+    return { code, out: out.join(""), err: err.join("") };
+  });
+
+const ok = (...args: ReadonlyArray<string>) =>
+  cli(...args).pipe(Effect.tap((r) => Effect.sync(() => assert.strictEqual(r.code, 0))));
+
+const fail = (args: ReadonlyArray<string>, needle: string) =>
+  cli(...args).pipe(
+    Effect.tap((r) =>
+      Effect.sync(() => {
+        assert.strictEqual(r.code, 2);
+        assert.include(r.err, needle);
+      }),
+    ),
+  );
+
+const names = (p: string) =>
+  P.loadFleet(p).pipe(Effect.map((f) => f.targets.map((t) => t.alias).sort()));
+const git = (args: ReadonlyArray<string>, cwd?: string) =>
+  runCaptured("git", args, cwd === undefined ? undefined : { cwd }).pipe(
+    Effect.tap((r) => Effect.sync(() => assert.strictEqual(r.code, 0, r.stderr))),
+  );
+const put = (p: string, s: string, mode = 0o600) =>
+  Effect.tryPromise(() => writeFile(p, s).then(() => chmod(p, mode))).pipe(Effect.orDie);
+
+describe("sc-remote fleet and security contracts", () => {
+  it.effect("migrates v2 manifest to v3 and routes via bastion", () =>
+    Effect.gen(function* () {
+      const fleet = yield* D.fleetFromUnknown(v2());
+      const doc = yield* D.fleetToDict(fleet);
+      const t = (doc["targets"] as ReadonlyArray<Record<string, unknown>>)[1] ?? {};
+      assert.deepStrictEqual(
+        [doc["version"], t["endpoint"], "inventory_path" in t],
+        [3, "admin@server.example", false],
+      );
+      const r1 = yield* D.routeFor(fleet, "laptop", "server");
+      assert.deepStrictEqual(
+        [D.routeKind(r1), D.routeEndpoint(r1)],
+        ["direct", "admin@server.example"],
+      );
+      const mesh: D.FleetConfig = {
+        targets: [tgt("laptop"), tgt("bastion", "ops@b.example"), tgt("server", "root@s.int")],
+        sources: {
+          laptop: src("laptop", ["bastion"], "bastion"),
+          bastion: src("bastion", ["server"]),
+        },
+      };
+      yield* D.validateFleet(mesh);
+      const r2 = yield* D.routeFor(mesh, "laptop", "server");
+      assert.deepStrictEqual([D.routeKind(r2), D.routeEndpoint(r2)], ["broker", "ops@b.example"]);
+    }),
+  );
+
+  it.effect("manages hosts, routes, local-target protection, and secret guards", () =>
+    withEnv((root) =>
+      Effect.gen(function* () {
+        yield* ok("init", "--source", "laptop");
+        assert.include(
+          (yield* ok("host", "add", "srv", "--endpoint", "a@s.example")).out,
+          "added=srv",
+        );
+        assert.strictEqual(
+          D.routeKind(yield* D.routeFor(yield* P.loadFleet(P.localFleetPath()), "laptop", "srv")),
+          "direct",
+        );
+        yield* fail(["host", "remove", "laptop"], "active local target");
+        yield* ok("host", "remove", "srv");
+        assert.deepStrictEqual(yield* names(P.localFleetPath()), ["laptop"]);
+        const bad: ReadonlyArray<readonly [ReadonlyArray<string>, string]> = [
+          [
+            ["host", "add", "x", "--endpoint", "-----BEGIN OPENSSH PRIVATE KEY-----"],
+            "private-key",
+          ],
+          [["backend", "set", "https://u:p@example.com/f.git"], "inline credentials"],
+          [["backend", "set", "https://example.com/f.git?token=v"], "query parameters"],
+          [["host", "add", "x", "--endpoint", "ssh://u:p@example.com"], "without credentials"],
+        ];
+        for (const [args, msg] of bad) yield* fail(args, msg);
+        assert.isTrue(
+          Exit.isFailure(yield* Effect.exit(D.fleetFromUnknown({ ...v2(), api_token: "x" }))),
+        );
+        const key = join(root, "key");
+        yield* fail(
+          ["backend", "set", "git@example.com:o/r.git", "--ssh-key", join(root, "no")],
+          "does not exist",
+        );
+        yield* put(key, "fixture", 0o644);
+        yield* fail(
+          ["backend", "set", "git@example.com:o/r.git", "--ssh-key", key],
+          "group or others",
+        );
+        yield* put(key, "fixture", 0o600);
+        yield* ok("backend", "set", "git@example.com:o/r.git", "--ssh-key", key);
+        assert.strictEqual((yield* P.loadSettings()).backend_ssh_key, key);
+      }),
+    ),
+  );
+});
+
+describe("sc-remote backend sync protocol and Stage 1 twins", () => {
+  it.effect("bootstraps, clones, and replays concurrent remote updates", () =>
+    withEnv((root) =>
+      Effect.gen(function* () {
+        const remote = join(root, "remote.git");
+        const comp = join(root, "comp");
+        yield* git(["init", "--bare", "--initial-branch=main", remote]);
+        yield* ok("init", "--source", "laptop");
+        yield* ok("backend", "set", remote);
+        assert.include((yield* ok("sync")).out, "revision=");
+        yield* git(["clone", remote, comp]);
+        const raw = yield* Effect.tryPromise(() => readFile(join(comp, "fleet.json"), "utf8")).pipe(
+          Effect.orDie,
+        );
+        const cf = yield* D.fleetFromUnknown(
+          yield* Schema.decodeUnknownEffect(D.UnknownJsonSchema)(raw).pipe(Effect.orDie),
+        );
+        yield* P.saveFleet(join(comp, "fleet.json"), {
+          targets: [...cf.targets, tgt("db", "a@db.example")],
+          sources: cf.sources,
+        });
+        yield* git(["add", "fleet.json"], comp);
+        yield* git(
+          ["-c", "user.name=c", "-c", "user.email=c@localhost", "commit", "-m", "db"],
+          comp,
+        );
+        yield* git(["push"], comp);
+        yield* ok("host", "add", "srv", "--endpoint", "a@s.example");
+        const want = ["db", "laptop", "srv"];
+        assert.deepStrictEqual(yield* names(P.backendFleetPath()), want);
+        assert.deepStrictEqual(yield* names(P.localFleetPath()), want);
+        setXdg(join(root, "second"));
+        yield* ok("backend", "set", remote);
+        yield* ok("sync");
+        assert.deepStrictEqual(yield* names(P.backendFleetPath()), want);
+      }),
+    ),
+  );
+
+  it.live("ExclusiveCheckout twin: serializes concurrent lockers and reclaims dead PID lock", () =>
+    withEnv((root) =>
+      Effect.gen(function* () {
+        yield* Effect.tryPromise(() => mkdir(join(root, "s"), { recursive: true })).pipe(
+          Effect.orDie,
+        );
+        const lock = P.backendLockPath();
+        const active = yield* Ref.make(0);
+        const peak = yield* Ref.make(0);
+        const job = withBackendLock(
+          lock,
+          Ref.updateAndGet(active, (n) => n + 1).pipe(
+            Effect.tap((n) => Ref.update(peak, (m) => Math.max(m, n))),
+            Effect.andThen(Effect.sleep("25 millis")),
+            Effect.andThen(Ref.update(active, (n) => n - 1)),
+          ),
+        );
+        const [f1, f2] = [yield* Effect.forkChild(job), yield* Effect.forkChild(job)];
+        yield* Fiber.join(f1);
+        yield* Fiber.join(f2);
+        assert.strictEqual(yield* Ref.get(peak), 1);
+        const stale = JSON.stringify({
+          pid: 999999,
+          startedAt: Date.now(),
+          host: hostname(),
+          nonce: "d",
+        });
+        yield* put(lock, stale);
+        assert.strictEqual(
+          yield* withBackendLock(lock, Effect.succeed("ok"), { timeoutMs: 2_000 }),
+          "ok",
+        );
+      }),
+    ),
+  );
+
+  it.effect(
+    "CacheNeverAheadOfRemote twin: failed push leaves local cache behind unpushed commit",
+    () =>
+      withEnv((root) =>
+        Effect.gen(function* () {
+          const remote = join(root, "remote.git");
+          yield* git(["init", "--bare", "--initial-branch=main", remote]);
+          yield* ok("init", "--source", "laptop");
+          yield* ok("backend", "set", remote);
+          yield* ok("sync");
+          yield* ok("host", "add", "pending", "--endpoint", "u@p.example", "--no-sync");
+          yield* put(join(remote, "hooks", "pre-receive"), "#!/bin/sh\nexit 1\n", 0o755);
+          yield* fail(["sync"], "push");
+          assert.deepStrictEqual(yield* names(P.localFleetPath()), ["laptop"]);
+        }),
+      ),
+  );
+
+  it.effect("preserves binary stdin, exit code, and SSH quoting through bundle", () =>
+    withEnv((root) =>
+      Effect.gen(function* () {
+        const b = join(process.cwd(), "dist", "sc-remote.mjs");
+        const bin = join(root, "bin");
+        yield* Effect.tryPromise(() => mkdir(bin, { recursive: true })).pipe(Effect.orDie);
+        yield* put(join(bin, "ssh"), "#!/bin/sh\nprintf '%s\\n' \"$@\"\n", 0o755);
+        const env = { ...process.env, PATH: `${bin}:${process.env["PATH"] ?? ""}` };
+        const run = (args: ReadonlyArray<string>, input?: Buffer) =>
+          spawnSync(b, args, { env, input });
+        const blob = Buffer.from([...Array.from({ length: 256 }, (_, i) => i), 0, 255, 13, 10]);
+        assert.strictEqual(run(["init", "--source", "laptop"]).status, 0);
+        assert.strictEqual(run(["host", "add", "srv", "--endpoint", "o@s.example"]).status, 0);
+        assert.isTrue(
+          Buffer.from(
+            run(
+              ["run", "laptop", "--", process.execPath, "-e", "process.stdin.pipe(process.stdout)"],
+              blob,
+            ).stdout,
+          ).equals(blob),
+        );
+        assert.strictEqual(
+          run(["run", "laptop", "--", process.execPath, "-e", "process.exit(37)"]).status,
+          37,
+        );
+        assert.include(
+          run(["run", "srv", "--", "echo", "a b", "it's"]).stdout.toString("utf8"),
+          "echo 'a b' 'it'\"'\"'s'",
+        );
+      }),
+    ),
+  );
+});
