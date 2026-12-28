@@ -130,6 +130,10 @@ export const runInherited = (
             child.on("close", (code, signal) => {
               cleanup();
               if (code === null && signal !== null && options?.terminateOnSignal === true) {
+                if (signal === "SIGPIPE") {
+                  resume(Effect.succeed(128 + (osConstants.signals.SIGPIPE ?? 13)));
+                  return;
+                }
                 process.kill(process.pid, signal);
                 return;
               }

@@ -286,6 +286,9 @@ const parseIntFlag = (raw: string, flag: string): Effect.Effect<number, UserErro
   return Effect.succeed(Number.parseInt(raw, 10));
 };
 
+const isMissingFlagValue = (value: string | undefined): boolean =>
+  value === undefined || value === "-h" || value === "--" || /^--[A-Za-z0-9]/.test(value);
+
 const consumeValue = (
   args: ReadonlyArray<string>,
   index: number,
@@ -297,7 +300,7 @@ const consumeValue = (
     return Effect.succeed({ value: current.slice(eq + 1), next: index + 1 });
   }
   const value = args[index + 1];
-  if (value === undefined || value === "-h" || value === "--" || /^--[A-Za-z0-9]/.test(value)) {
+  if (isMissingFlagValue(value) || value === undefined) {
     return Effect.fail(new UserError({ message: `argument ${flag}: expected one argument` }));
   }
   return Effect.succeed({ value, next: index + 2 });
@@ -423,13 +426,42 @@ const rejectExtraPositionals = (
   return Effect.void;
 };
 
-const hasHelpFlag = (args: ReadonlyArray<string>): boolean => {
-  for (const token of args) {
-    if (token === "--") {
+const EMPTY_FLAGS: ReadonlySet<string> = new Set();
+
+const ACTION_VALUE_FLAGS: ReadonlyMap<string, ReadonlySet<string>> = new Map([
+  ["init", new Set(["--source", "--role", "--local-target", "--endpoint", "--detect-hostname"])],
+  ["check", new Set(["--timeout"])],
+  ["herdr", new Set(["--session"])],
+  ["backend set", new Set(["--ssh-key"])],
+  ["host add", new Set(["--endpoint", "--role", "--platform", "--direct-from"])],
+  [
+    "sources add",
+    new Set([
+      "--local-target",
+      "--role",
+      "--detect-hostname",
+      "--fallback-bastion",
+      "--alias-mode",
+    ]),
+  ],
+  ["sources route-add", new Set(["--endpoint"])],
+  ["fleet export", new Set(["--output"])],
+]);
+
+const hasHelpFlag = (args: ReadonlyArray<string>, valueFlags: ReadonlySet<string>): boolean => {
+  for (let i = 0; i < args.length; i += 1) {
+    const token = args[i];
+    if (token === undefined || token === "--") {
       return false;
     }
     if (token === "-h" || token === "--help") {
       return true;
+    }
+    if (valueFlags.has(token)) {
+      if (isMissingFlagValue(args[i + 1])) {
+        return false;
+      }
+      i += 1;
     }
   }
   return false;
@@ -476,19 +508,26 @@ export const parseArgs = (argv: ReadonlyArray<string>): Effect.Effect<CliCommand
       return yield* new UserError({ message: "the following arguments are required: action" });
     }
     const rest = argv.slice(index + 1);
-    if (action !== "run" && hasHelpFlag(rest)) {
+    if (action !== "run") {
       const sub = rest[0];
       const nestedKey = sub !== undefined && !sub.startsWith("-") ? `${action} ${sub}` : undefined;
-      if (nestedKey !== undefined && HELP_TOPICS.has(nestedKey) && hasHelpFlag(rest.slice(1))) {
-        return { _tag: "help", topic: nestedKey } as const;
+      if (nestedKey !== undefined && HELP_TOPICS.has(nestedKey)) {
+        const nestedFlags = ACTION_VALUE_FLAGS.get(nestedKey) ?? EMPTY_FLAGS;
+        if (hasHelpFlag(rest.slice(1), nestedFlags)) {
+          return { _tag: "help", topic: nestedKey } as const;
+        }
+      } else {
+        const actionFlags = ACTION_VALUE_FLAGS.get(action) ?? EMPTY_FLAGS;
+        if (hasHelpFlag(rest, actionFlags)) {
+          return { _tag: "help", topic: HELP_TOPICS.has(action) ? action : undefined } as const;
+        }
       }
-      return { _tag: "help", topic: HELP_TOPICS.has(action) ? action : undefined } as const;
     }
 
     if (action === "init") {
       const bag = yield* parseOptionBag(
         rest,
-        new Set(["--source", "--role", "--local-target", "--endpoint", "--detect-hostname"]),
+        ACTION_VALUE_FLAGS.get("init") ?? EMPTY_FLAGS,
         new Set(["--herdr", "--force"]),
         false,
       );
@@ -532,7 +571,12 @@ export const parseArgs = (argv: ReadonlyArray<string>): Effect.Effect<CliCommand
     }
 
     if (action === "check") {
-      const bag = yield* parseOptionBag(rest, new Set(["--timeout"]), new Set(), false);
+      const bag = yield* parseOptionBag(
+        rest,
+        ACTION_VALUE_FLAGS.get("check") ?? EMPTY_FLAGS,
+        new Set(),
+        false,
+      );
       const target = yield* requirePositional(bag, 0, "target");
       yield* rejectExtraPositionals(bag, 1);
       const rawTimeout = lastFlag(bag, "--timeout");
@@ -560,27 +604,17 @@ export const parseArgs = (argv: ReadonlyArray<string>): Effect.Effect<CliCommand
         if (token === "-h" || token === "--help") {
           return { _tag: "help", topic: "run" } as const;
         }
-        if (target === undefined && flagName(token) === "--timeout") {
-          const consumed = yield* consumeValue(rest, cursor, "--timeout");
-          timeout = yield* parseIntFlag(consumed.value, "--timeout");
-          cursor = consumed.next;
-          continue;
-        }
-        if (target === undefined) {
-          if (token.startsWith("--")) {
-            return yield* new UserError({ message: `unrecognized arguments: ${token}` });
-          }
-          target = token;
-          cursor += 1;
-          continue;
-        }
         if (flagName(token) === "--timeout") {
           const consumed = yield* consumeValue(rest, cursor, "--timeout");
           timeout = yield* parseIntFlag(consumed.value, "--timeout");
           cursor = consumed.next;
           continue;
         }
-        command.push(...rest.slice(cursor));
+        if (token.startsWith("--")) {
+          return yield* new UserError({ message: `unrecognized arguments: ${token}` });
+        }
+        target = token;
+        command.push(...rest.slice(cursor + 1));
         break;
       }
       if (target === undefined) {
@@ -597,7 +631,12 @@ export const parseArgs = (argv: ReadonlyArray<string>): Effect.Effect<CliCommand
     }
 
     if (action === "herdr") {
-      const bag = yield* parseOptionBag(rest, new Set(["--session"]), new Set(), false);
+      const bag = yield* parseOptionBag(
+        rest,
+        ACTION_VALUE_FLAGS.get("herdr") ?? EMPTY_FLAGS,
+        new Set(),
+        false,
+      );
       const target = yield* requirePositional(bag, 0, "target");
       yield* rejectExtraPositionals(bag, 1);
       return {
@@ -624,7 +663,12 @@ export const parseArgs = (argv: ReadonlyArray<string>): Effect.Effect<CliCommand
       }
       const subRest = rest.slice(1);
       if (sub === "set") {
-        const bag = yield* parseOptionBag(subRest, new Set(["--ssh-key"]), new Set(), false);
+        const bag = yield* parseOptionBag(
+          subRest,
+          ACTION_VALUE_FLAGS.get("backend set") ?? EMPTY_FLAGS,
+          new Set(),
+          false,
+        );
         const url = yield* requirePositional(bag, 0, "url");
         yield* rejectExtraPositionals(bag, 1);
         return { _tag: "backend-set", url, sshKey: lastFlag(bag, "--ssh-key") } as const;
@@ -660,7 +704,7 @@ export const parseArgs = (argv: ReadonlyArray<string>): Effect.Effect<CliCommand
       if (sub === "add") {
         const bag = yield* parseOptionBag(
           subRest,
-          new Set(["--endpoint", "--role", "--platform", "--direct-from"]),
+          ACTION_VALUE_FLAGS.get("host add") ?? EMPTY_FLAGS,
           new Set(["--herdr", "--no-direct", "--replace", "--sync", "--no-sync"]),
           false,
         );
@@ -716,13 +760,7 @@ export const parseArgs = (argv: ReadonlyArray<string>): Effect.Effect<CliCommand
       if (sub === "add") {
         const bag = yield* parseOptionBag(
           subRest,
-          new Set([
-            "--local-target",
-            "--role",
-            "--detect-hostname",
-            "--fallback-bastion",
-            "--alias-mode",
-          ]),
+          ACTION_VALUE_FLAGS.get("sources add") ?? EMPTY_FLAGS,
           new Set(["--sync", "--no-sync"]),
           false,
         );
@@ -768,7 +806,7 @@ export const parseArgs = (argv: ReadonlyArray<string>): Effect.Effect<CliCommand
       if (sub === "route-add") {
         const bag = yield* parseOptionBag(
           subRest,
-          new Set(["--endpoint"]),
+          ACTION_VALUE_FLAGS.get("sources route-add") ?? EMPTY_FLAGS,
           new Set(["--sync", "--no-sync"]),
           false,
         );
@@ -855,7 +893,12 @@ export const parseArgs = (argv: ReadonlyArray<string>): Effect.Effect<CliCommand
         } as const;
       }
       if (sub === "export") {
-        const bag = yield* parseOptionBag(subRest, new Set(["--output"]), new Set(), false);
+        const bag = yield* parseOptionBag(
+          subRest,
+          ACTION_VALUE_FLAGS.get("fleet export") ?? EMPTY_FLAGS,
+          new Set(),
+          false,
+        );
         yield* rejectExtraPositionals(bag, 0);
         return { _tag: "fleet-export", fleet, output: lastFlag(bag, "--output") } as const;
       }

@@ -149,6 +149,14 @@ describe("sc-remote fleet and security contracts", () => {
         yield* fail(["host", "remove", "laptop"], "active local target");
         yield* ok("host", "remove", "srv");
         assert.deepStrictEqual(yield* names(P.localFleetPath()), ["laptop"]);
+        yield* fail(["init", "--source", "laptop", "--role", "--help"], "expected one");
+        yield* fail(["init", "--role", "--help"], "expected one");
+        yield* fail(["host", "add", "db", "--endpoint", "a", "--role", "--help"], "expected one");
+        yield* fail(["--role", "--help"], "unrecognized arguments");
+        assert.include(
+          (yield* ok("init", "--role", "work", "--help")).out,
+          "usage: sc-remote init",
+        );
         yield* fail(
           ["host", "add", "db", "--endpoint", "a", "--role", "--no-sync"],
           "expected one",
@@ -302,6 +310,30 @@ describe("sc-remote backend sync protocol and Stage 1 twins", () => {
           yield* withBackendLock(lock, Effect.succeed("reclaim-ok"), { timeoutMs: 2_000 }),
           "reclaim-ok",
         );
+        yield* put(lock, "");
+        assert.isTrue(
+          Exit.isFailure(
+            yield* Effect.exit(
+              withBackendLock(lock, Effect.succeed("too-early"), {
+                timeoutMs: 80,
+                malformedGraceMs: 2_000,
+              }),
+            ),
+          ),
+        );
+        yield* Effect.tryPromise(() => rm(lock, { force: true })).pipe(Effect.orDie);
+        yield* ok("init", "--source", "laptop");
+        yield* Effect.tryPromise(() => mkdir(`${lock}.d`, { recursive: true })).pipe(Effect.orDie);
+        yield* put(lock, mkLock(999999, Date.now(), "stale-race"));
+        yield* put(`${lock}.d/stale-race`, mkLock(999999, Date.now(), "stale-race"));
+        const reclaimCodes = yield* Effect.tryPromise(() =>
+          Promise.all([
+            spawnBundle(["host", "add", "r1", "--endpoint", "u@r1.example", "--no-sync"]),
+            spawnBundle(["host", "add", "r2", "--endpoint", "u@r2.example", "--no-sync"]),
+          ]),
+        ).pipe(Effect.orDie);
+        assert.deepStrictEqual(reclaimCodes, [0, 0]);
+        assert.deepStrictEqual(yield* names(P.localFleetPath()), ["laptop", "r1", "r2"]);
       }),
     ),
   );
@@ -362,9 +394,34 @@ describe("sc-remote backend sync protocol and Stage 1 twins", () => {
           run(["shell", "laptop"], Buffer.from("kill -TERM $$\n")).signal,
           "SIGTERM",
         );
+        const pipeShell = run(["shell", "laptop"], Buffer.from("kill -PIPE $$\n"));
+        assert.strictEqual(pipeShell.status, 141);
+        assert.notInclude(pipeShell.stderr.toString("utf8"), "unsettled top-level await");
+        const closedOut = yield* Effect.tryPromise(
+          () =>
+            new Promise<{ readonly code: number | null; readonly err: string }>((resolve) => {
+              const child = spawn(b, ["--help"], { env, stdio: ["ignore", "pipe", "pipe"] });
+              let err = "";
+              child.stderr.on("data", (chunk: Buffer) => {
+                err += chunk.toString("utf8");
+              });
+              child.stdout.destroy();
+              child.on("close", (code) => resolve({ code, err }));
+            }),
+        ).pipe(Effect.orDie);
+        assert.deepStrictEqual(closedOut, { code: 141, err: "" });
         assert.strictEqual(run(["run", "laptop", "/bin/echo", "-h"]).stdout.toString(), "-h\n");
         assert.include(run(["run", "laptop", "echo", "--help"]).stdout.toString(), "Usage: echo");
         assert.include(run(["run", "--help"]).stdout.toString(), "usage: sc-remote run");
+        assert.strictEqual(run(["run", "laptop", "--timeout", "5", "echo", "after"]).status, 2);
+        assert.include(
+          run(["run", "srv", "--timeout", "5", "echo", "after"]).stdout.toString("utf8"),
+          "--timeout 5 echo after",
+        );
+        assert.strictEqual(
+          run(["run", "--timeout", "5", "laptop", "/bin/echo", "after"]).stdout.toString(),
+          "after\n",
+        );
         assert.include(
           run(["run", "srv", "--", "echo", "a b", "it's"]).stdout.toString("utf8"),
           "echo 'a b' 'it'\"'\"'s'",
