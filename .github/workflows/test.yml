@@ -78,13 +78,98 @@ jobs:
           echo "$ACTIONLINT_SHA256  $RUNNER_TEMP/$archive" | sha256sum --check
           tar -xzf "$RUNNER_TEMP/$archive" -C "$RUNNER_TEMP" actionlint
           "$RUNNER_TEMP/actionlint" -color
-      # The oldest and newest supported Pythons, in this one job.
-      - uses: actions/setup-python@v7
+      - uses: actions/setup-node@v6
         with:
-          python-version: |
-            3.10
-            3.13
-      - name: Test on the oldest supported Python
-        run: PYTHONPATH=src python3.10 -m unittest discover -s tests -v
-      - name: Test on the newest supported Python
-        run: PYTHONPATH=src python3.13 -m unittest discover -s tests -v
+          node-version: "24"
+      - name: Install pnpm and dependencies
+        run: |
+          npm install --global pnpm@12.31.0
+          pnpm install --frozen-lockfile
+      - name: Typecheck
+        run: pnpm run typecheck
+      - name: Lint
+        run: pnpm run lint
+      - name: Format check
+        run: pnpm run format:check
+      - name: Build single-file bundle
+        run: pnpm run build
+      - name: Check single-file bundle determinism
+        run: pnpm run build:check
+      - name: Offline bundle smoke test
+        run: |
+          tmp="$(mktemp -d)"
+          cp dist/sc-remote.mjs "$tmp/sc-remote.mjs"
+          chmod 0755 "$tmp/sc-remote.mjs"
+          test "$(grep -c '^#!' "$tmp/sc-remote.mjs")" -eq 1
+          (cd / && env -i PATH="/usr/bin:/bin:$(dirname "$(command -v node)")" HOME="" NODE_PATH="" "$tmp/sc-remote.mjs" --version)
+          rm -rf "$tmp"
+      - name: Run tests
+        run: pnpm run test
+      - name: Run TLA+ protocol checks
+        run: pnpm exec node scripts/check-spec.mts --report "$RUNNER_TEMP/spec-report.json"
+      - name: Verify spec-lock manifest against report
+        run: |
+          python3 - "$RUNNER_TEMP/spec-report.json" spec-lock.json <<'PY'
+          import json, sys
+
+          report = json.load(open(sys.argv[1], encoding="utf-8"))
+          lock = json.load(open(sys.argv[2], encoding="utf-8"))
+          errors = []
+
+          def index(entries, key):
+              return {e[key]: e for e in (entries or [])}
+
+          lock_safety = index(lock.get("safety"), "config")
+          rep_safety = index(report.get("safety"), "config")
+          if set(lock_safety) != set(rep_safety):
+              errors.append(f"safety config mismatch: lock={sorted(lock_safety)} report={sorted(rep_safety)}")
+          for cfg, spec in lock_safety.items():
+              entry = rep_safety.get(cfg, {})
+              floor = spec["min_states"]
+              if entry.get("status") != "checked" or entry.get("queue_empty") is not True:
+                  errors.append(f"safety {cfg}: not fully checked ({entry})")
+              elif not isinstance(entry.get("distinct_states"), int) or entry["distinct_states"] < floor:
+                  errors.append(f"safety {cfg}: distinct_states {entry.get('distinct_states')} < floor {floor}")
+
+          lock_live = index(lock.get("liveness"), "config")
+          rep_live = index(report.get("liveness"), "config")
+          if set(lock_live) != set(rep_live):
+              errors.append(f"liveness config mismatch: lock={sorted(lock_live)} report={sorted(rep_live)}")
+          for cfg in lock_live:
+              entry = rep_live.get(cfg, {})
+              if entry.get("status") != "checked" or entry.get("queue_empty") is not True or (entry.get("distinct_states") or 0) < 1:
+                  errors.append(f"liveness {cfg}: not fully checked ({entry})")
+
+          lock_weak = index(lock.get("weaker"), "config")
+          rep_weak = index(report.get("weaker"), "config")
+          if set(lock_weak) != set(rep_weak):
+              errors.append(f"weaker config mismatch: lock={sorted(lock_weak)} report={sorted(rep_weak)}")
+          for cfg, spec in lock_weak.items():
+              entry = rep_weak.get(cfg, {})
+              if (
+                  entry.get("status") != "counterexample"
+                  or entry.get("violated_invariant") != spec["expected_invariant"]
+                  or (entry.get("trace_len") or 0) < 1
+              ):
+                  errors.append(f"weaker {cfg}: expected counterexample for {spec['expected_invariant']}, got {entry}")
+
+          lock_flips = index(lock.get("flips"), "name")
+          rep_flips = index(report.get("flips"), "name")
+          if set(lock_flips) != set(rep_flips):
+              errors.append(f"flips mismatch: lock={sorted(lock_flips)} report={sorted(rep_flips)}")
+          for name, spec in lock_flips.items():
+              entry = rep_flips.get(name, {})
+              if (
+                  entry.get("status") != "counterexample"
+                  or entry.get("guard_occurrences") != 1
+                  or entry.get("violated_invariant") != spec["invariant"]
+                  or (entry.get("trace_len") or 0) < 1
+              ):
+                  errors.append(f"flip {name}: expected single-guard counterexample for {spec['invariant']}, got {entry}")
+
+          if errors:
+              for err in errors:
+                  print(f"::error title=spec-lock::{err}")
+              sys.exit(1)
+          print("spec-lock-ok")
+          PY

@@ -6,6 +6,9 @@ __pycache__/
 build/
 dist/
 .coverage
+.proof/
+spec-report.json
+node_modules/
 
 # Fleet state and credentials are runtime data, never source.
 fleet.json

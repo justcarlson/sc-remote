@@ -1,0 +1,28 @@
+{
+  "safety": [{ "config": "spec/BackendSync.cfg", "min_states": 500 }],
+  "liveness": [{ "config": "spec/BackendSyncLiveness.cfg" }],
+  "weaker": [
+    { "config": "spec/BackendSyncNoLock.cfg", "expected_invariant": "ExclusiveCheckout" },
+    {
+      "config": "spec/BackendSyncPrePushCache.cfg",
+      "expected_invariant": "CacheNeverAheadOfRemote"
+    }
+  ],
+  "flips": [
+    {
+      "name": "exclusive-checkout-guard",
+      "invariant": "ExclusiveCheckout",
+      "spec": "spec/BackendSync.tla"
+    },
+    {
+      "name": "cache-after-push-guard",
+      "invariant": "CacheNeverAheadOfRemote",
+      "spec": "spec/BackendSync.tla"
+    },
+    {
+      "name": "ack-requires-push-guard",
+      "invariant": "NoLostAckedWrite",
+      "spec": "spec/BackendSync.tla"
+    }
+  ]
+}

@@ -11,12 +11,13 @@ the backend you choose.
 ## Install
 
 ```bash
-python3 -m pip install --user git+https://github.com/justcarlson/sc-remote.git
-# or
-uv tool install git+https://github.com/justcarlson/sc-remote.git
+pnpm install --frozen-lockfile
+pnpm run build
+# binary: ./dist/sc-remote.mjs (package bin: sc-remote)
 ```
 
-Python 3.10+, OpenSSH, and Git are the only runtime requirements.
+Node 24.22+, OpenSSH, and Git are the only runtime requirements. The built
+`dist/sc-remote.mjs` bundle is self-contained and requires no `node_modules`.
 
 ## Start a fleet
 
