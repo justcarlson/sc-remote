@@ -334,6 +334,41 @@ describe("sc-remote backend sync protocol and Stage 1 twins", () => {
         ).pipe(Effect.orDie);
         assert.deepStrictEqual(reclaimCodes, [0, 0]);
         assert.deepStrictEqual(yield* names(P.localFleetPath()), ["laptop", "r1", "r2"]);
+        const livePayload = mkLock(process.pid, Date.now() - 10_000, "live-eio");
+        yield* Effect.tryPromise(() => mkdir(`${lock}.d`, { recursive: true })).pipe(Effect.orDie);
+        yield* put(lock, livePayload);
+        yield* put(`${lock}.d/live-eio`, livePayload);
+        yield* Effect.tryPromise(() => utimes(lock, old, old)).pipe(Effect.orDie);
+        yield* Effect.tryPromise(() => utimes(`${lock}.d/live-eio`, old, old)).pipe(Effect.orDie);
+        const failEio = () => Effect.fail({ code: "EIO", message: "EIO: i/o error, read" });
+        const dirErr = yield* withBackendLock(lock, Effect.succeed("bad"), {
+          timeoutMs: 2_500,
+          malformedGraceMs: 2_000,
+          readText: failEio,
+        }).pipe(Effect.match({ onFailure: (err) => P.errorMessage(err), onSuccess: () => "" }));
+        assert.include(dirErr, "EIO");
+        assert.strictEqual(
+          yield* Effect.tryPromise(() => readFile(lock, "utf8")).pipe(Effect.orDie),
+          livePayload,
+        );
+        assert.strictEqual(
+          yield* Effect.tryPromise(() => readFile(`${lock}.d/live-eio`, "utf8")).pipe(Effect.orDie),
+          livePayload,
+        );
+        yield* Effect.tryPromise(() => rm(`${lock}.d`, { recursive: true, force: true })).pipe(
+          Effect.orDie,
+        );
+        const fileErr = yield* withBackendLock(lock, Effect.succeed("bad"), {
+          timeoutMs: 2_500,
+          malformedGraceMs: 2_000,
+          readText: failEio,
+        }).pipe(Effect.match({ onFailure: (err) => P.errorMessage(err), onSuccess: () => "" }));
+        assert.include(fileErr, "EIO");
+        assert.strictEqual(
+          yield* Effect.tryPromise(() => readFile(lock, "utf8")).pipe(Effect.orDie),
+          livePayload,
+        );
+        assert.isFalse(yield* P.pathExists(`${lock}.d`));
       }),
     ),
   );

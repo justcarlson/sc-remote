@@ -14,7 +14,7 @@ import {
 } from "node:fs/promises";
 import { hostname } from "node:os";
 import { dirname, join } from "node:path";
-import { Duration, Effect, Exit, Schema } from "effect";
+import { Duration, Effect, Exit, Match, Schema } from "effect";
 import { UserError } from "./domain.mts";
 import { ensurePrivateDir, errorMessage, isErrnoCode } from "./paths.mts";
 
@@ -34,7 +34,20 @@ export interface LockOptions {
   readonly malformedGraceMs?: number;
   readonly retryBaseMs?: number;
   readonly retryMaxMs?: number;
+  readonly readText?: (path: string) => Effect.Effect<string, unknown>;
 }
+
+type LockReadResult =
+  | { readonly _tag: "Missing" }
+  | { readonly _tag: "ReadError"; readonly message: string }
+  | { readonly _tag: "Corrupt" }
+  | { readonly _tag: "Valid"; readonly payload: LockPayload };
+
+const defaultReadText = (path: string): Effect.Effect<string, unknown> =>
+  Effect.tryPromise({
+    try: () => readFile(path, "utf8"),
+    catch: (cause) => cause,
+  });
 
 const DEFAULT_TIMEOUT_MS = 10_000;
 const DEFAULT_STALE_TTL_MS = 60_000;
@@ -59,19 +72,23 @@ const lstatQuietly = (path: string) =>
     catch: () => undefined,
   }).pipe(Effect.catch(() => Effect.succeed(undefined)));
 
-const readLockPayload = (lockPath: string): Effect.Effect<LockPayload | undefined> =>
-  Effect.tryPromise({
-    try: () => readFile(lockPath, "utf8"),
-    catch: () => undefined,
-  }).pipe(
-    Effect.flatMap((raw) =>
-      raw === undefined
-        ? Effect.succeed(undefined)
-        : Schema.decodeUnknownEffect(LockPayloadJsonSchema)(raw).pipe(
-            Effect.catch(() => Effect.succeed(undefined)),
-          ),
+const readLockPayload = (
+  lockPath: string,
+  readText: (path: string) => Effect.Effect<string, unknown> = defaultReadText,
+): Effect.Effect<LockReadResult> =>
+  readText(lockPath).pipe(
+    Effect.mapError((cause): LockReadResult =>
+      isErrnoCode(cause, "ENOENT")
+        ? { _tag: "Missing" }
+        : { _tag: "ReadError", message: errorMessage(cause) },
     ),
-    Effect.catch(() => Effect.succeed(undefined)),
+    Effect.flatMap((raw) =>
+      Schema.decodeUnknownEffect(LockPayloadJsonSchema)(raw).pipe(
+        Effect.map((payload): LockReadResult => ({ _tag: "Valid", payload })),
+        Effect.catch(() => Effect.succeed<LockReadResult>({ _tag: "Corrupt" })),
+      ),
+    ),
+    Effect.catch((result) => Effect.succeed(result)),
   );
 
 const isAbandoned = (
@@ -80,27 +97,37 @@ const isAbandoned = (
   nowMs: number,
   staleTtlMs: number,
   malformedGraceMs: number,
-): Effect.Effect<boolean> =>
+  readText?: (path: string) => Effect.Effect<string, unknown>,
+): Effect.Effect<boolean, UserError> =>
   Effect.gen(function* () {
     const info = yield* lstatQuietly(filePath);
     if (info === undefined || !info.isFile()) {
       return false;
     }
-    const owner = yield* readLockPayload(filePath);
-    if (
-      owner === undefined ||
-      !Number.isSafeInteger(owner.pid) ||
-      owner.pid <= 0 ||
-      owner.host.length === 0 ||
-      owner.nonce.length === 0 ||
-      (expectedNonce !== undefined && owner.nonce !== expectedNonce)
-    ) {
-      return nowMs - info.mtimeMs >= malformedGraceMs;
-    }
-    if (owner.host !== hostname()) {
-      return nowMs - owner.startedAt >= staleTtlMs;
-    }
-    return isPidDead(owner.pid);
+    const read = yield* readLockPayload(filePath, readText);
+    return yield* Match.value(read).pipe(
+      Match.tag("Missing", () => Effect.succeed(false)),
+      Match.tag("ReadError", ({ message }) =>
+        Effect.fail(new UserError({ message: `failed to read lock ${filePath}: ${message}` })),
+      ),
+      Match.tag("Corrupt", () => Effect.succeed(nowMs - info.mtimeMs >= malformedGraceMs)),
+      Match.tag("Valid", ({ payload: owner }) => {
+        if (
+          !Number.isSafeInteger(owner.pid) ||
+          owner.pid <= 0 ||
+          owner.host.length === 0 ||
+          owner.nonce.length === 0 ||
+          (expectedNonce !== undefined && owner.nonce !== expectedNonce)
+        ) {
+          return Effect.succeed(nowMs - info.mtimeMs >= malformedGraceMs);
+        }
+        if (owner.host !== hostname()) {
+          return Effect.succeed(nowMs - owner.startedAt >= staleTtlMs);
+        }
+        return Effect.succeed(isPidDead(owner.pid));
+      }),
+      Match.exhaustive,
+    );
   });
 
 const unlinkStatus = (path: string): Effect.Effect<"removed" | "missing" | "failed"> =>
@@ -133,6 +160,7 @@ const recoverDir = (
   nowMs: number,
   staleTtlMs: number,
   malformedGraceMs: number,
+  readText?: (path: string) => Effect.Effect<string, unknown>,
 ): Effect.Effect<void, UserError> =>
   Effect.gen(function* () {
     const info = yield* lstatQuietly(dir);
@@ -151,7 +179,9 @@ const recoverDir = (
       return;
     }
     for (const nonce of entries) {
-      if (yield* isAbandoned(join(dir, nonce), nonce, nowMs, staleTtlMs, malformedGraceMs)) {
+      if (
+        yield* isAbandoned(join(dir, nonce), nonce, nowMs, staleTtlMs, malformedGraceMs, readText)
+      ) {
         yield* releaseDirTicket(dir, nonce);
       }
     }
@@ -226,10 +256,21 @@ const tryLinkTicket = (
     ),
   );
 
-const releaseLock = (lockPath: string, token: LockPayload): Effect.Effect<void> =>
+const releaseLock = (
+  lockPath: string,
+  token: LockPayload,
+  readText?: (path: string) => Effect.Effect<string, unknown>,
+): Effect.Effect<void> =>
   Effect.gen(function* () {
-    const current = yield* readLockPayload(lockPath);
-    if (current !== undefined && current.nonce === token.nonce) {
+    const current = yield* readLockPayload(lockPath, readText);
+    const ownsLock = Match.value(current).pipe(
+      Match.tag("Valid", ({ payload }) => payload.nonce === token.nonce),
+      Match.tag("Missing", () => false),
+      Match.tag("ReadError", () => false),
+      Match.tag("Corrupt", () => false),
+      Match.exhaustive,
+    );
+    if (ownsLock) {
       yield* unlinkStatus(lockPath);
     }
     yield* releaseDirTicket(`${lockPath}.d`, token.nonce);
@@ -289,7 +330,7 @@ const acquireLock = (
             published = true;
             break;
           }
-          yield* recoverDir(dir, Date.now(), staleTtlMs, malformedGraceMs);
+          yield* recoverDir(dir, Date.now(), staleTtlMs, malformedGraceMs, options?.readText);
           const now = Date.now();
           if (now >= deadline) {
             const dirInfo = yield* lstatQuietly(dir);
@@ -317,6 +358,7 @@ const acquireLock = (
             Date.now(),
             staleTtlMs,
             malformedGraceMs,
+            options?.readText,
           );
           if (abandoned) {
             const removed = yield* unlinkStatus(lockPath);
@@ -345,5 +387,5 @@ export const withBackendLock = <A, E, R>(
   Effect.acquireUseRelease(
     acquireLock(lockPath, options),
     () => effect,
-    (token) => releaseLock(lockPath, token),
+    (token) => releaseLock(lockPath, token, options?.readText),
   );
