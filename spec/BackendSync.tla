@@ -9,21 +9,25 @@ CONSTANTS
   WriteCacheAfterPush
 
 Procs == {"p1", "p2"}
+Writes == {"w1", "w2", "ext1", "ext2"}
 Pcs == {"idle", "locked", "fetched", "committed", "pushed", "cached", "aborted", "done"}
-MaxRev == 3
+
+WriteOf(p) == IF p = "p1" THEN "w1" ELSE "w2"
+NextExt(n) == IF n = 0 THEN "ext1" ELSE "ext2"
 
 VARIABLES
   lockOwner,
   checkoutOwner,
   checkoutConflict,
-  remoteRev,
+  remoteWrites,
   remoteAdv,
-  localCache,
+  localCacheWrites,
   cacheDiverged,
   pc,
-  baseRev,
-  pendingRev,
-  pushedRev,
+  baseWrites,
+  pendingWrites,
+  remoteAcked,
+  localAcked,
   retries,
   crashes,
   crashed
@@ -32,14 +36,15 @@ vars == <<
   lockOwner,
   checkoutOwner,
   checkoutConflict,
-  remoteRev,
+  remoteWrites,
   remoteAdv,
-  localCache,
+  localCacheWrites,
   cacheDiverged,
   pc,
-  baseRev,
-  pendingRev,
-  pushedRev,
+  baseWrites,
+  pendingWrites,
+  remoteAcked,
+  localAcked,
   retries,
   crashes,
   crashed
@@ -49,38 +54,40 @@ TypeOK ==
   /\ lockOwner \in Procs \cup {"none"}
   /\ checkoutOwner \in Procs \cup {"none"}
   /\ checkoutConflict \in BOOLEAN
-  /\ remoteRev \in 0..MaxRev
+  /\ remoteWrites \subseteq Writes
   /\ remoteAdv \in 0..MaxRemoteAdv
-  /\ localCache \in 0..MaxRev
+  /\ localCacheWrites \subseteq Writes
   /\ cacheDiverged \in BOOLEAN
   /\ pc \in [Procs -> Pcs]
-  /\ baseRev \in [Procs -> 0..MaxRev]
-  /\ pendingRev \in [Procs -> 0..MaxRev]
-  /\ pushedRev \in [Procs -> 0..MaxRev]
+  /\ baseWrites \in [Procs -> SUBSET Writes]
+  /\ pendingWrites \in [Procs -> SUBSET Writes]
+  /\ remoteAcked \subseteq Writes
+  /\ localAcked \subseteq Writes
   /\ retries \in [Procs -> 0..MaxRetries]
   /\ crashes \in 0..MaxCrashes
   /\ crashed \in [Procs -> BOOLEAN]
 
 ExclusiveCheckout == ~checkoutConflict
 
-CacheNeverAheadOfRemote == localCache <= remoteRev /\ ~cacheDiverged
+CacheNeverAheadOfRemote == localCacheWrites \subseteq remoteWrites /\ ~cacheDiverged
 
 NoLostAckedWrite ==
-  \A p \in Procs :
-    pc[p] = "cached" => (pushedRev[p] > 0 /\ pushedRev[p] <= remoteRev)
+  /\ remoteAcked \subseteq remoteWrites
+  /\ localAcked \subseteq (remoteWrites \cap localCacheWrites)
 
 Init ==
   /\ lockOwner = "none"
   /\ checkoutOwner = "none"
   /\ checkoutConflict = FALSE
-  /\ remoteRev = 0
+  /\ remoteWrites = {}
   /\ remoteAdv = 0
-  /\ localCache = 0
+  /\ localCacheWrites = {}
   /\ cacheDiverged = FALSE
   /\ pc = [p \in Procs |-> "idle"]
-  /\ baseRev = [p \in Procs |-> 0]
-  /\ pendingRev = [p \in Procs |-> 0]
-  /\ pushedRev = [p \in Procs |-> 0]
+  /\ baseWrites = [p \in Procs |-> {}]
+  /\ pendingWrites = [p \in Procs |-> {}]
+  /\ remoteAcked = {}
+  /\ localAcked = {}
   /\ retries = [p \in Procs |-> 0]
   /\ crashes = 0
   /\ crashed = [p \in Procs |-> FALSE]
@@ -93,7 +100,7 @@ AcquireLock(p) ==
   /\ checkoutConflict' = (checkoutConflict \/ (checkoutOwner # "none" /\ checkoutOwner # p))
   /\ checkoutOwner' = p
   /\ pc' = [pc EXCEPT ![p] = "locked"]
-  /\ UNCHANGED <<remoteRev, remoteAdv, localCache, cacheDiverged, baseRev, pendingRev, pushedRev, retries, crashes, crashed>>
+  /\ UNCHANGED <<remoteWrites, remoteAdv, localCacheWrites, cacheDiverged, baseWrites, pendingWrites, remoteAcked, localAcked, retries, crashes, crashed>>
 
 ReclaimStaleLock(p) ==
   /\ pc[p] = "idle"
@@ -105,88 +112,85 @@ ReclaimStaleLock(p) ==
   /\ checkoutConflict' = (checkoutConflict \/ (checkoutOwner # "none" /\ checkoutOwner # p))
   /\ checkoutOwner' = p
   /\ pc' = [pc EXCEPT ![p] = "locked"]
-  /\ UNCHANGED <<remoteRev, remoteAdv, localCache, cacheDiverged, baseRev, pendingRev, pushedRev, retries, crashes, crashed>>
-
-ReapStaleLock(p) ==
-  /\ pc[p] = "done"
-  /\ ~crashed[p]
-  /\ lockOwner # "none"
-  /\ crashed[lockOwner]
-  /\ lockOwner' = "none"
-  /\ checkoutOwner' = "none"
-  /\ UNCHANGED <<checkoutConflict, remoteRev, remoteAdv, localCache, cacheDiverged, pc, baseRev, pendingRev, pushedRev, retries, crashes, crashed>>
+  /\ UNCHANGED <<remoteWrites, remoteAdv, localCacheWrites, cacheDiverged, baseWrites, pendingWrites, remoteAcked, localAcked, retries, crashes, crashed>>
 
 Fetch(p) ==
   /\ pc[p] = "locked"
-  /\ remoteRev < MaxRev
-  /\ baseRev' = [baseRev EXCEPT ![p] = remoteRev]
-  /\ pendingRev' = [pendingRev EXCEPT ![p] = remoteRev + 1]
+  /\ WriteOf(p) \notin remoteWrites
+  /\ baseWrites' = [baseWrites EXCEPT ![p] = remoteWrites]
+  /\ pendingWrites' = [pendingWrites EXCEPT ![p] = remoteWrites \cup {WriteOf(p)}]
   /\ pc' = [pc EXCEPT ![p] = "fetched"]
-  /\ UNCHANGED <<lockOwner, checkoutOwner, checkoutConflict, remoteRev, remoteAdv, localCache, cacheDiverged, pushedRev, retries, crashes, crashed>>
+  /\ UNCHANGED <<lockOwner, checkoutOwner, checkoutConflict, remoteWrites, remoteAdv, localCacheWrites, cacheDiverged, remoteAcked, localAcked, retries, crashes, crashed>>
 
 Commit(p) ==
   /\ pc[p] = "fetched"
   /\ pc' = [pc EXCEPT ![p] = "committed"]
-  /\ UNCHANGED <<lockOwner, checkoutOwner, checkoutConflict, remoteRev, remoteAdv, localCache, cacheDiverged, baseRev, pendingRev, pushedRev, retries, crashes, crashed>>
+  /\ UNCHANGED <<lockOwner, checkoutOwner, checkoutConflict, remoteWrites, remoteAdv, localCacheWrites, cacheDiverged, baseWrites, pendingWrites, remoteAcked, localAcked, retries, crashes, crashed>>
 
 PrePushCacheWrite(p) ==
   /\ pc[p] = "committed"
   /\ ~WriteCacheAfterPush \* FLIP: cache-after-push-guard
-  /\ localCache' = pendingRev[p]
-  /\ cacheDiverged' = (cacheDiverged \/ pendingRev[p] > remoteRev)
-  /\ UNCHANGED <<lockOwner, checkoutOwner, checkoutConflict, remoteRev, remoteAdv, pc, baseRev, pendingRev, pushedRev, retries, crashes, crashed>>
+  /\ localCacheWrites' = localCacheWrites \cup pendingWrites[p]
+  /\ cacheDiverged' = (cacheDiverged \/ ~(pendingWrites[p] \subseteq remoteWrites))
+  /\ UNCHANGED <<lockOwner, checkoutOwner, checkoutConflict, remoteWrites, remoteAdv, pc, baseWrites, pendingWrites, remoteAcked, localAcked, retries, crashes, crashed>>
 
 PushOk(p) ==
   /\ pc[p] = "committed"
-  /\ baseRev[p] = remoteRev
-  /\ pendingRev[p] <= MaxRev
-  /\ remoteRev' = pendingRev[p]
-  /\ pushedRev' = [pushedRev EXCEPT ![p] = pendingRev[p]] \* FLIP: ack-requires-push-guard
+  /\ baseWrites[p] = remoteWrites \* FLIP: ack-requires-push-guard
+  /\ remoteWrites' = pendingWrites[p]
+  /\ remoteAcked' = remoteAcked \cup {WriteOf(p)}
   /\ pc' = [pc EXCEPT ![p] = "pushed"]
-  /\ UNCHANGED <<lockOwner, checkoutOwner, checkoutConflict, remoteAdv, localCache, cacheDiverged, baseRev, pendingRev, retries, crashes, crashed>>
+  /\ UNCHANGED <<lockOwner, checkoutOwner, checkoutConflict, remoteAdv, localCacheWrites, cacheDiverged, baseWrites, pendingWrites, localAcked, retries, crashes, crashed>>
 
 PushRaceRetry(p) ==
   /\ pc[p] = "committed"
-  /\ baseRev[p] # remoteRev
+  /\ baseWrites[p] # remoteWrites
   /\ retries[p] < MaxRetries
   /\ retries' = [retries EXCEPT ![p] = @ + 1]
   /\ pc' = [pc EXCEPT ![p] = "locked"]
-  /\ UNCHANGED <<lockOwner, checkoutOwner, checkoutConflict, remoteRev, remoteAdv, localCache, cacheDiverged, baseRev, pendingRev, pushedRev, crashes, crashed>>
+  /\ UNCHANGED <<lockOwner, checkoutOwner, checkoutConflict, remoteWrites, remoteAdv, localCacheWrites, cacheDiverged, baseWrites, pendingWrites, remoteAcked, localAcked, crashes, crashed>>
 
 PushRaceAbort(p) ==
   /\ pc[p] = "committed"
-  /\ baseRev[p] # remoteRev
+  /\ baseWrites[p] # remoteWrites
   /\ retries[p] = MaxRetries
   /\ pc' = [pc EXCEPT ![p] = "aborted"]
-  /\ UNCHANGED <<lockOwner, checkoutOwner, checkoutConflict, remoteRev, remoteAdv, localCache, cacheDiverged, baseRev, pendingRev, pushedRev, retries, crashes, crashed>>
+  /\ UNCHANGED <<lockOwner, checkoutOwner, checkoutConflict, remoteWrites, remoteAdv, localCacheWrites, cacheDiverged, baseWrites, pendingWrites, remoteAcked, localAcked, retries, crashes, crashed>>
 
 WriteCacheAfterPushStep(p) ==
   /\ pc[p] = "pushed"
-  /\ localCache' = IF pushedRev[p] > localCache THEN pushedRev[p] ELSE localCache
+  /\ localCacheWrites' = localCacheWrites \cup pendingWrites[p]
+  /\ localAcked' = localAcked \cup {WriteOf(p)}
   /\ pc' = [pc EXCEPT ![p] = "cached"]
-  /\ UNCHANGED <<lockOwner, checkoutOwner, checkoutConflict, remoteRev, remoteAdv, cacheDiverged, baseRev, pendingRev, pushedRev, retries, crashes, crashed>>
+  /\ UNCHANGED <<lockOwner, checkoutOwner, checkoutConflict, remoteWrites, remoteAdv, cacheDiverged, baseWrites, pendingWrites, remoteAcked, retries, crashes, crashed>>
+
+SyncPullCache(p) ==
+  /\ pc[p] = "locked"
+  /\ (WriteOf(p) \in remoteWrites \/ localCacheWrites # remoteWrites)
+  /\ localCacheWrites' = remoteWrites
+  /\ pc' = [pc EXCEPT ![p] = "cached"]
+  /\ UNCHANGED <<lockOwner, checkoutOwner, checkoutConflict, remoteWrites, remoteAdv, cacheDiverged, baseWrites, pendingWrites, remoteAcked, localAcked, retries, crashes, crashed>>
 
 ReleaseLock(p) ==
   /\ pc[p] \in {"cached", "aborted"}
   /\ lockOwner' = IF lockOwner = p THEN "none" ELSE lockOwner
   /\ checkoutOwner' = IF checkoutOwner = p THEN "none" ELSE checkoutOwner
   /\ pc' = [pc EXCEPT ![p] = "done"]
-  /\ UNCHANGED <<checkoutConflict, remoteRev, remoteAdv, localCache, cacheDiverged, baseRev, pendingRev, pushedRev, retries, crashes, crashed>>
+  /\ UNCHANGED <<checkoutConflict, remoteWrites, remoteAdv, localCacheWrites, cacheDiverged, baseWrites, pendingWrites, remoteAcked, localAcked, retries, crashes, crashed>>
 
-SyncHealCache(p) ==
-  /\ lockOwner = "none"
-  /\ localCache < remoteRev
+RestartForSync(p) ==
+  /\ pc[p] = "done"
   /\ ~crashed[p]
-  /\ pc[p] \in {"idle", "done"}
-  /\ localCache' = remoteRev
-  /\ UNCHANGED <<lockOwner, checkoutOwner, checkoutConflict, remoteRev, remoteAdv, cacheDiverged, pc, baseRev, pendingRev, pushedRev, retries, crashes, crashed>>
+  /\ (localCacheWrites # remoteWrites \/ (lockOwner # "none" /\ crashed[lockOwner]))
+  /\ pc' = [pc EXCEPT ![p] = "idle"]
+  /\ UNCHANGED <<lockOwner, checkoutOwner, checkoutConflict, remoteWrites, remoteAdv, localCacheWrites, cacheDiverged, baseWrites, pendingWrites, remoteAcked, localAcked, retries, crashes, crashed>>
 
 RemoteAdvance ==
   /\ remoteAdv < MaxRemoteAdv
-  /\ remoteRev < MaxRev
-  /\ remoteRev' = remoteRev + 1
+  /\ remoteWrites' = remoteWrites \cup {NextExt(remoteAdv)}
+  /\ remoteAcked' = remoteAcked \cup {NextExt(remoteAdv)}
   /\ remoteAdv' = remoteAdv + 1
-  /\ UNCHANGED <<lockOwner, checkoutOwner, checkoutConflict, localCache, cacheDiverged, pc, baseRev, pendingRev, pushedRev, retries, crashes, crashed>>
+  /\ UNCHANGED <<lockOwner, checkoutOwner, checkoutConflict, localCacheWrites, cacheDiverged, pc, baseWrites, pendingWrites, localAcked, retries, crashes, crashed>>
 
 Crash(p) ==
   /\ crashes < MaxCrashes
@@ -195,20 +199,13 @@ Crash(p) ==
   /\ crashed' = [crashed EXCEPT ![p] = TRUE]
   /\ pc' = [pc EXCEPT ![p] = "idle"]
   /\ checkoutOwner' = IF checkoutOwner = p THEN "none" ELSE checkoutOwner
-  /\ UNCHANGED <<lockOwner, checkoutConflict, remoteRev, remoteAdv, localCache, cacheDiverged, baseRev, pendingRev, pushedRev, retries>>
-
-FinishStuckAtMaxRev(p) ==
-  /\ pc[p] = "locked"
-  /\ remoteRev = MaxRev
-  /\ pc' = [pc EXCEPT ![p] = "aborted"]
-  /\ UNCHANGED <<lockOwner, checkoutOwner, checkoutConflict, remoteRev, remoteAdv, localCache, cacheDiverged, baseRev, pendingRev, pushedRev, retries, crashes, crashed>>
+  /\ UNCHANGED <<lockOwner, checkoutConflict, remoteWrites, remoteAdv, localCacheWrites, cacheDiverged, baseWrites, pendingWrites, remoteAcked, localAcked, retries>>
 
 Next ==
   \/ RemoteAdvance
   \/ \E p \in Procs :
        \/ AcquireLock(p)
        \/ ReclaimStaleLock(p)
-       \/ ReapStaleLock(p)
        \/ Fetch(p)
        \/ Commit(p)
        \/ PrePushCacheWrite(p)
@@ -216,28 +213,28 @@ Next ==
        \/ PushRaceRetry(p)
        \/ PushRaceAbort(p)
        \/ WriteCacheAfterPushStep(p)
+       \/ SyncPullCache(p)
        \/ ReleaseLock(p)
-       \/ SyncHealCache(p)
+       \/ RestartForSync(p)
        \/ Crash(p)
-       \/ FinishStuckAtMaxRev(p)
 
 Spec == Init /\ [][Next]_vars
 
 Fairness ==
   \A p \in Procs :
+    /\ WF_vars(AcquireLock(p))
     /\ WF_vars(ReclaimStaleLock(p))
-    /\ WF_vars(ReapStaleLock(p))
     /\ WF_vars(Fetch(p))
     /\ WF_vars(Commit(p))
     /\ WF_vars(PushOk(p))
     /\ WF_vars(PushRaceRetry(p))
     /\ WF_vars(PushRaceAbort(p))
     /\ WF_vars(WriteCacheAfterPushStep(p))
+    /\ WF_vars(SyncPullCache(p))
     /\ WF_vars(ReleaseLock(p))
-    /\ WF_vars(SyncHealCache(p))
-    /\ WF_vars(FinishStuckAtMaxRev(p))
+    /\ WF_vars(RestartForSync(p))
 
 LiveSpec == Spec /\ Fairness
 
-EventuallySettled == <>[](lockOwner = "none" /\ localCache = remoteRev)
+EventuallySettled == <>[](lockOwner = "none" /\ localCacheWrites = remoteWrites)
 ====

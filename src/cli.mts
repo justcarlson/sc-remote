@@ -2,7 +2,13 @@ import { rm } from "node:fs/promises";
 import { hostname } from "node:os";
 import { dirname } from "node:path";
 import { Effect, Match } from "effect";
-import { mutateFleet, prepareMutation, syncBackend } from "./backend.mts";
+import {
+  mutateFleet,
+  prepareMutationUnlocked,
+  syncBackend,
+  syncBackendUnlocked,
+} from "./backend.mts";
+import { withBackendLock } from "./lock.mts";
 import {
   DEFAULT_CONNECT_TIMEOUT,
   type FleetConfig,
@@ -30,6 +36,7 @@ import {
 import {
   atomicWriteText,
   backendDir,
+  backendLockPath,
   ensurePrivateDir,
   errorMessage,
   expandHome,
@@ -49,7 +56,7 @@ import { resolveSsh, routeCommand, runInherited, sshCommand } from "./process.mt
 
 export type CliCommand =
   | { readonly _tag: "version" }
-  | { readonly _tag: "help" }
+  | { readonly _tag: "help"; readonly topic: string | undefined }
   | {
       readonly _tag: "init";
       readonly fleet: string | undefined;
@@ -216,6 +223,60 @@ const HELP_TEXT = [
   "",
 ].join("\n");
 
+const HELP_TOPICS: ReadonlyMap<string, string> = new Map([
+  [
+    "init",
+    "usage: sc-remote init [-h] --source SOURCE [--role ROLE] [--local-target TARGET] [--endpoint ENDPOINT] [--detect-hostname NAME] [--herdr] [--force]\n",
+  ],
+  ["source", "usage: sc-remote source [-h]\n"],
+  ["list", "usage: sc-remote list [-h] [--json]\n"],
+  ["resolve", "usage: sc-remote resolve [-h] [--json] target\n"],
+  ["check", "usage: sc-remote check [-h] [--timeout TIMEOUT] target\n"],
+  ["run", "usage: sc-remote run [-h] [--timeout TIMEOUT] target ...\n"],
+  ["shell", "usage: sc-remote shell [-h] target\n"],
+  ["herdr", "usage: sc-remote herdr [-h] [--session SESSION] target\n"],
+  ["sync", "usage: sc-remote sync [-h] [--json]\n"],
+  ["backend", "usage: sc-remote backend [-h] {set,status,clear,reset-checkout} ...\n"],
+  ["backend set", "usage: sc-remote backend set [-h] [--ssh-key SSH_KEY] url\n"],
+  ["backend status", "usage: sc-remote backend status [-h]\n"],
+  ["backend clear", "usage: sc-remote backend clear [-h]\n"],
+  ["backend reset-checkout", "usage: sc-remote backend reset-checkout [-h]\n"],
+  ["host", "usage: sc-remote host [-h] {add,remove} ...\n"],
+  [
+    "host add",
+    "usage: sc-remote host add [-h] --endpoint ENDPOINT [--role ROLE] [--platform PLATFORM] [--herdr] [--direct-from SOURCE] [--no-direct] [--replace] [--sync | --no-sync] alias\n",
+  ],
+  ["host remove", "usage: sc-remote host remove [-h] [--sync | --no-sync] alias\n"],
+  [
+    "sources",
+    "usage: sc-remote sources [-h] {add,remove,route-add,route-remove,set-bastion,clear-bastion} ...\n",
+  ],
+  [
+    "sources add",
+    "usage: sc-remote sources add [-h] --local-target TARGET [--role ROLE] [--detect-hostname NAME] [--fallback-bastion BASTION] [--alias-mode {target_endpoint,target_name}] [--sync | --no-sync] name\n",
+  ],
+  ["sources remove", "usage: sc-remote sources remove [-h] [--sync | --no-sync] name\n"],
+  [
+    "sources route-add",
+    "usage: sc-remote sources route-add [-h] [--endpoint ENDPOINT] [--sync | --no-sync] source target\n",
+  ],
+  [
+    "sources route-remove",
+    "usage: sc-remote sources route-remove [-h] [--sync | --no-sync] source target\n",
+  ],
+  [
+    "sources set-bastion",
+    "usage: sc-remote sources set-bastion [-h] [--sync | --no-sync] source bastion\n",
+  ],
+  [
+    "sources clear-bastion",
+    "usage: sc-remote sources clear-bastion [-h] [--sync | --no-sync] source\n",
+  ],
+  ["fleet", "usage: sc-remote fleet [-h] {import,export} ...\n"],
+  ["fleet import", "usage: sc-remote fleet import [-h] [--force] [--sync | --no-sync] path\n"],
+  ["fleet export", "usage: sc-remote fleet export [-h] [--output OUTPUT]\n"],
+]);
+
 const parseIntFlag = (raw: string, flag: string): Effect.Effect<number, UserError> => {
   if (!/^-?\d+$/.test(raw)) {
     return Effect.fail(
@@ -236,7 +297,7 @@ const consumeValue = (
     return Effect.succeed({ value: current.slice(eq + 1), next: index + 1 });
   }
   const value = args[index + 1];
-  if (value === undefined) {
+  if (value === undefined || value === "-h" || value === "--" || /^--[A-Za-z0-9]/.test(value)) {
     return Effect.fail(new UserError({ message: `argument ${flag}: expected one argument` }));
   }
   return Effect.succeed({ value, next: index + 2 });
@@ -389,7 +450,7 @@ export const parseArgs = (argv: ReadonlyArray<string>): Effect.Effect<CliCommand
         return { _tag: "version" } as const;
       }
       if (token === "-h" || token === "--help") {
-        return { _tag: "help" } as const;
+        return { _tag: "help", topic: undefined } as const;
       }
       const name = flagName(token);
       if (name === "--fleet") {
@@ -415,8 +476,13 @@ export const parseArgs = (argv: ReadonlyArray<string>): Effect.Effect<CliCommand
       return yield* new UserError({ message: "the following arguments are required: action" });
     }
     const rest = argv.slice(index + 1);
-    if (hasHelpFlag(rest)) {
-      return { _tag: "help" } as const;
+    if (action !== "run" && hasHelpFlag(rest)) {
+      const sub = rest[0];
+      const nestedKey = sub !== undefined && !sub.startsWith("-") ? `${action} ${sub}` : undefined;
+      if (nestedKey !== undefined && HELP_TOPICS.has(nestedKey) && hasHelpFlag(rest.slice(1))) {
+        return { _tag: "help", topic: nestedKey } as const;
+      }
+      return { _tag: "help", topic: HELP_TOPICS.has(action) ? action : undefined } as const;
     }
 
     if (action === "init") {
@@ -490,6 +556,9 @@ export const parseArgs = (argv: ReadonlyArray<string>): Effect.Effect<CliCommand
         if (token === "--") {
           command.push(...rest.slice(cursor));
           break;
+        }
+        if (token === "-h" || token === "--help") {
+          return { _tag: "help", topic: "run" } as const;
         }
         if (target === undefined && flagName(token) === "--timeout") {
           const consumed = yield* consumeValue(rest, cursor, "--timeout");
@@ -843,9 +912,10 @@ const executeCommand = (cmd: CliCommand, io: CliIo): Effect.Effect<number, UserE
         io.stdout(`sc-remote ${VERSION}\n`);
         return 0;
       }),
-    help: () =>
+    help: ({ topic }) =>
       Effect.sync(() => {
-        io.stdout(HELP_TEXT);
+        const text = topic === undefined ? undefined : HELP_TOPICS.get(topic);
+        io.stdout(text ?? HELP_TEXT);
         return 0;
       }),
     "backend-set": ({ url, sshKey }) =>
@@ -900,17 +970,20 @@ const executeCommand = (cmd: CliCommand, io: CliIo): Effect.Effect<number, UserE
         return 0;
       }),
     "backend-reset-checkout": () =>
-      Effect.gen(function* () {
-        const checkout = backendDir();
-        if (yield* pathExists(checkout)) {
-          yield* Effect.tryPromise({
-            try: () => rm(checkout, { recursive: true, force: true }),
-            catch: (cause) => new UserError({ message: errorMessage(cause) }),
-          });
-        }
-        io.stdout(`removed_checkout=${checkout}\n`);
-        return 0;
-      }),
+      withBackendLock(
+        backendLockPath(),
+        Effect.gen(function* () {
+          const checkout = backendDir();
+          if (yield* pathExists(checkout)) {
+            yield* Effect.tryPromise({
+              try: () => rm(checkout, { recursive: true, force: true }),
+              catch: (cause) => new UserError({ message: errorMessage(cause) }),
+            });
+          }
+          io.stdout(`removed_checkout=${checkout}\n`);
+          return 0;
+        }),
+      ),
     sync: ({ fleet, json }) =>
       Effect.gen(function* () {
         if (fleet !== undefined) {
@@ -936,12 +1009,6 @@ const executeCommand = (cmd: CliCommand, io: CliIo): Effect.Effect<number, UserE
         const local = localTarget ?? initSource;
         yield* validateName(initSource, "source name");
         yield* validateName(local, "local target");
-        const path = yield* selectedFleetPath(fleet);
-        if ((yield* pathExists(path)) && !force) {
-          return yield* new UserError({
-            message: `fleet already exists at ${path}; use --force to replace it`,
-          });
-        }
         const hostnames =
           detectHostnames.length > 0 ? detectHostnames : [shortHostname(hostname()), initSource];
         const config: FleetConfig = {
@@ -967,7 +1034,20 @@ const executeCommand = (cmd: CliCommand, io: CliIo): Effect.Effect<number, UserE
             },
           },
         };
-        yield* saveFleet(path, config);
+        const writeInit = Effect.gen(function* () {
+          const path = yield* selectedFleetPath(fleet);
+          if ((yield* pathExists(path)) && !force) {
+            return yield* new UserError({
+              message: `fleet already exists at ${path}; use --force to replace it`,
+            });
+          }
+          yield* saveFleet(path, config);
+          return path;
+        });
+        const path =
+          fleet !== undefined
+            ? yield* writeInit
+            : yield* withBackendLock(backendLockPath(), writeInit);
         io.stdout(`fleet=${path}\n`);
         io.stdout(`source=${initSource}\n`);
         return 0;
@@ -975,17 +1055,33 @@ const executeCommand = (cmd: CliCommand, io: CliIo): Effect.Effect<number, UserE
     "fleet-import": ({ fleet, path, force, sync }) =>
       Effect.gen(function* () {
         const imported = yield* loadFleet(expandHome(path));
-        const destination = yield* prepareMutation(fleet, false);
-        if ((yield* pathExists(destination)) && !force) {
-          return yield* new UserError({
-            message: `fleet already exists at ${destination}; use --force to replace it`,
-          });
+        if (fleet !== undefined) {
+          const destination = expandHome(fleet);
+          if ((yield* pathExists(destination)) && !force) {
+            return yield* new UserError({
+              message: `fleet already exists at ${destination}; use --force to replace it`,
+            });
+          }
+          yield* saveFleet(destination, imported);
+          io.stdout(`imported=${String(imported.targets.length)}\n`);
+          return 0;
         }
-        yield* saveFleet(destination, imported);
-        const settings = yield* loadSettings();
-        if (fleet === undefined && settings.backend_url.length > 0 && sync) {
-          yield* syncBackend("Import fleet state");
-        }
+        yield* withBackendLock(
+          backendLockPath(),
+          Effect.gen(function* () {
+            const settings = yield* loadSettings();
+            const destination = yield* prepareMutationUnlocked(settings, false);
+            if ((yield* pathExists(destination)) && !force) {
+              return yield* new UserError({
+                message: `fleet already exists at ${destination}; use --force to replace it`,
+              });
+            }
+            yield* saveFleet(destination, imported);
+            if (settings.backend_url.length > 0 && sync) {
+              yield* syncBackendUnlocked("Import fleet state");
+            }
+          }),
+        );
         io.stdout(`imported=${String(imported.targets.length)}\n`);
         return 0;
       }),
@@ -1087,7 +1183,7 @@ const executeCommand = (cmd: CliCommand, io: CliIo): Effect.Effect<number, UserE
         yield* mutateFleet(args.fleet, args.sync, `Add source ${args.name}`, (fleet) =>
           Effect.gen(function* () {
             yield* validateName(args.name, "source name");
-            if (fleet.sources[args.name] !== undefined) {
+            if (Object.hasOwn(fleet.sources, args.name)) {
               return yield* new UserError({
                 message: `source ${reprString(args.name)} already exists`,
               });
@@ -1347,7 +1443,7 @@ const executeCommand = (cmd: CliCommand, io: CliIo): Effect.Effect<number, UserE
         const resolved = yield* loadTargetRoute(fleet, source, target);
         if (routeKind(resolved.route) === "local") {
           const shell = process.env["SHELL"] ?? "/bin/sh";
-          return yield* runInherited(shell, []);
+          return yield* runInherited(shell, [], { terminateOnSignal: true });
         }
         yield* ensurePrivateDir(dirname(resolved.knownHosts));
         const endpoint = routeEndpoint(resolved.route);
@@ -1356,7 +1452,7 @@ const executeCommand = (cmd: CliCommand, io: CliIo): Effect.Effect<number, UserE
           base.splice(base.length - 1, 0, "-t");
           base.push(`sc-remote shell ${resolved.target.alias}`);
         }
-        return yield* runInherited(base[0] ?? "ssh", base.slice(1));
+        return yield* runInherited(base[0] ?? "ssh", base.slice(1), { terminateOnSignal: true });
       }),
     herdr: ({ fleet, source, target, session }) =>
       Effect.gen(function* () {
@@ -1367,11 +1463,13 @@ const executeCommand = (cmd: CliCommand, io: CliIo): Effect.Effect<number, UserE
           });
         }
         if (routeKind(resolved.route) === "local") {
-          return yield* runInherited("herdr", ["--session", session]);
+          return yield* runInherited("herdr", ["--session", session], { terminateOnSignal: true });
         }
         const endpoint = routeEndpoint(resolved.route);
         if (routeKind(resolved.route) === "direct") {
-          return yield* runInherited("herdr", ["--remote", endpoint, "--session", session]);
+          return yield* runInherited("herdr", ["--remote", endpoint, "--session", session], {
+            terminateOnSignal: true,
+          });
         }
         yield* ensurePrivateDir(dirname(resolved.knownHosts));
         const base = [
@@ -1383,7 +1481,7 @@ const executeCommand = (cmd: CliCommand, io: CliIo): Effect.Effect<number, UserE
           ),
         ];
         base.splice(base.length - 1, 0, "-t");
-        return yield* runInherited(base[0] ?? "ssh", base.slice(1));
+        return yield* runInherited(base[0] ?? "ssh", base.slice(1), { terminateOnSignal: true });
       }),
   });
 

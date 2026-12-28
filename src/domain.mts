@@ -263,7 +263,7 @@ export const requireSourceExact = (
   fleet: FleetConfig,
   name: string,
 ): Effect.Effect<SourceProfile, UserError> => {
-  const source = fleet.sources[name];
+  const source = Object.hasOwn(fleet.sources, name) ? fleet.sources[name] : undefined;
   if (source === undefined) {
     return Effect.fail(new UserError({ message: `unknown source profile ${reprString(name)}` }));
   }
@@ -279,7 +279,9 @@ export const directEndpoint = (
   source: SourceProfile,
   target: FleetTarget,
 ): Effect.Effect<string, UserError> => {
-  const override = source.endpoint_overrides[target.alias];
+  const override = Object.hasOwn(source.endpoint_overrides, target.alias)
+    ? source.endpoint_overrides[target.alias]
+    : undefined;
   if (override !== undefined) {
     return Effect.succeed(override);
   }

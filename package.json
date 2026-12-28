@@ -20,13 +20,14 @@
   "type": "module",
   "scripts": {
     "build": "node scripts/build.mts",
+    "build:check": "node scripts/build.mts --check",
     "typecheck": "tsrs --noEmit --fast",
     "lint": "oxlint --deny-warnings .",
     "format": "oxfmt .",
     "format:check": "oxfmt --check .",
     "test": "vitest run",
     "test:spec": "node scripts/check-spec.mts",
-    "check": "pnpm run typecheck && pnpm run lint && pnpm run format:check && pnpm run test && pnpm run test:spec && pnpm run build"
+    "check": "pnpm run typecheck && pnpm run lint && pnpm run format:check && pnpm run test && pnpm run test:spec && pnpm run build && pnpm run build:check"
   },
   "dependencies": {
     "@effect/platform-node": "4.2.2",

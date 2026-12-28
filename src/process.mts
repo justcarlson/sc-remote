@@ -30,7 +30,7 @@ const signalExitCode = (signal: NodeJS.Signals | null): number => {
     return 1;
   }
   const num = osConstants.signals[signal];
-  return num === undefined ? 1 : 128 + num;
+  return num === undefined ? 1 : -num & 0xff;
 };
 
 export const runCaptured = (
@@ -41,38 +41,47 @@ export const runCaptured = (
     readonly env?: NodeJS.ProcessEnv;
   },
 ): Effect.Effect<CommandResult, UserError> =>
-  Effect.callback<CommandResult, UserError>((resume) => {
-    const child = spawn(command, [...args], {
-      cwd: options?.cwd,
-      env: options?.env,
-      stdio: ["ignore", "pipe", "pipe"],
-    });
-    const stdoutChunks: Array<Buffer> = [];
-    const stderrChunks: Array<Buffer> = [];
-    child.stdout.on("data", (chunk: Buffer) => {
-      stdoutChunks.push(chunk);
-    });
-    child.stderr.on("data", (chunk: Buffer) => {
-      stderrChunks.push(chunk);
-    });
-    child.on("error", (err) => {
-      resume(Effect.fail(new UserError({ message: errorMessage(err) })));
-    });
-    child.on("close", (code, signal) => {
-      resume(
-        Effect.succeed({
-          code: code ?? signalExitCode(signal),
-          stdout: Buffer.concat(stdoutChunks).toString("utf8"),
-          stderr: Buffer.concat(stderrChunks).toString("utf8"),
-        }),
+  command.length === 0
+    ? Effect.fail(new UserError({ message: "command may not be empty" }))
+    : Effect.try({
+        try: () =>
+          spawn(command, [...args], {
+            cwd: options?.cwd,
+            env: options?.env,
+            stdio: ["ignore", "pipe", "pipe"],
+          }),
+        catch: (err) => new UserError({ message: errorMessage(err) }),
+      }).pipe(
+        Effect.flatMap((child) =>
+          Effect.callback<CommandResult, UserError>((resume) => {
+            const stdoutChunks: Array<Buffer> = [];
+            const stderrChunks: Array<Buffer> = [];
+            child.stdout.on("data", (chunk: Buffer) => {
+              stdoutChunks.push(chunk);
+            });
+            child.stderr.on("data", (chunk: Buffer) => {
+              stderrChunks.push(chunk);
+            });
+            child.on("error", (err) => {
+              resume(Effect.fail(new UserError({ message: errorMessage(err) })));
+            });
+            child.on("close", (code, signal) => {
+              resume(
+                Effect.succeed({
+                  code: code ?? signalExitCode(signal),
+                  stdout: Buffer.concat(stdoutChunks).toString("utf8"),
+                  stderr: Buffer.concat(stderrChunks).toString("utf8"),
+                }),
+              );
+            });
+            return Effect.sync(() => {
+              if (child.exitCode === null && child.signalCode === null) {
+                child.kill("SIGTERM");
+              }
+            });
+          }),
+        ),
       );
-    });
-    return Effect.sync(() => {
-      if (child.exitCode === null && child.signalCode === null) {
-        child.kill("SIGTERM");
-      }
-    });
-  });
 
 export const runInherited = (
   command: string,
@@ -80,47 +89,61 @@ export const runInherited = (
   options?: {
     readonly cwd?: string;
     readonly env?: NodeJS.ProcessEnv;
+    readonly terminateOnSignal?: boolean;
   },
 ): Effect.Effect<number, UserError> =>
-  Effect.callback<number, UserError>((resume) => {
-    const child = spawn(command, [...args], {
-      cwd: options?.cwd,
-      env: options?.env,
-      stdio: "inherit",
-    });
-    const forward = (signal: NodeJS.Signals) => () => {
-      if (child.exitCode === null && child.signalCode === null) {
-        child.kill(signal);
-      }
-    };
-    const onSigint = forward("SIGINT");
-    const onSigterm = forward("SIGTERM");
-    const onSighup = forward("SIGHUP");
-    process.on("SIGINT", onSigint);
-    process.on("SIGTERM", onSigterm);
-    process.on("SIGHUP", onSighup);
+  command.length === 0
+    ? Effect.fail(new UserError({ message: "command may not be empty" }))
+    : Effect.try({
+        try: () =>
+          spawn(command, [...args], {
+            cwd: options?.cwd,
+            env: options?.env,
+            stdio: "inherit",
+          }),
+        catch: (err) => new UserError({ message: errorMessage(err) }),
+      }).pipe(
+        Effect.flatMap((child) =>
+          Effect.callback<number, UserError>((resume) => {
+            const forward = (signal: NodeJS.Signals) => () => {
+              if (child.exitCode === null && child.signalCode === null) {
+                child.kill(signal);
+              }
+            };
+            const onSigint = forward("SIGINT");
+            const onSigterm = forward("SIGTERM");
+            const onSighup = forward("SIGHUP");
+            process.on("SIGINT", onSigint);
+            process.on("SIGTERM", onSigterm);
+            process.on("SIGHUP", onSighup);
 
-    const cleanup = (): void => {
-      process.off("SIGINT", onSigint);
-      process.off("SIGTERM", onSigterm);
-      process.off("SIGHUP", onSighup);
-    };
+            const cleanup = (): void => {
+              process.off("SIGINT", onSigint);
+              process.off("SIGTERM", onSigterm);
+              process.off("SIGHUP", onSighup);
+            };
 
-    child.on("error", (err) => {
-      cleanup();
-      resume(Effect.fail(new UserError({ message: errorMessage(err) })));
-    });
-    child.on("close", (code, signal) => {
-      cleanup();
-      resume(Effect.succeed(code ?? signalExitCode(signal)));
-    });
-    return Effect.sync(() => {
-      cleanup();
-      if (child.exitCode === null && child.signalCode === null) {
-        child.kill("SIGTERM");
-      }
-    });
-  });
+            child.on("error", (err) => {
+              cleanup();
+              resume(Effect.fail(new UserError({ message: errorMessage(err) })));
+            });
+            child.on("close", (code, signal) => {
+              cleanup();
+              if (code === null && signal !== null && options?.terminateOnSignal === true) {
+                process.kill(process.pid, signal);
+                return;
+              }
+              resume(Effect.succeed(code ?? signalExitCode(signal)));
+            });
+            return Effect.sync(() => {
+              cleanup();
+              if (child.exitCode === null && child.signalCode === null) {
+                child.kill("SIGTERM");
+              }
+            });
+          }),
+        ),
+      );
 
 export const sshCommand = (
   endpoint: string,

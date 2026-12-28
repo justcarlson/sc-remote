@@ -6,7 +6,37 @@ import { Data, Effect, Option, Schema } from "effect";
 import { check } from "tla-ts";
 
 const SpecFile = "spec/BackendSync.tla";
+const LockFile = "spec-lock.json";
 const CheckTimeoutMs = 30_000;
+
+const SpecLockSchema = Schema.Struct({
+  safety: Schema.Array(
+    Schema.Struct({
+      config: Schema.String,
+      min_states: Schema.Number,
+    }),
+  ),
+  liveness: Schema.Array(
+    Schema.Struct({
+      config: Schema.String,
+    }),
+  ),
+  weaker: Schema.Array(
+    Schema.Struct({
+      config: Schema.String,
+      expected_invariant: Schema.String,
+    }),
+  ),
+  flips: Schema.Array(
+    Schema.Struct({
+      name: Schema.String,
+      invariant: Schema.String,
+      spec: Schema.String,
+    }),
+  ),
+});
+
+const SpecLockJson = Schema.fromJsonString(SpecLockSchema);
 
 class SpecCheckError extends Data.TaggedError("SpecCheckError")<{
   readonly detail: string;
@@ -72,8 +102,8 @@ const FLIPS: ReadonlyArray<FlipSpec> = [
   {
     name: "ack-requires-push-guard",
     expectedInvariant: "NoLostAckedWrite",
-    find: "/\\ pushedRev' = [pushedRev EXCEPT ![p] = pendingRev[p]] \\* FLIP: ack-requires-push-guard",
-    replace: "/\\ pushedRev' = pushedRev",
+    find: "/\\ baseWrites[p] = remoteWrites \\* FLIP: ack-requires-push-guard",
+    replace: "/\\ TRUE",
   },
 ];
 
@@ -83,7 +113,7 @@ const flipConfig = (invariant: string): string =>
     "CONSTANTS",
     "  MaxCrashes = 1",
     "  MaxRetries = 1",
-    "  MaxRemoteAdv = 1",
+    "  MaxRemoteAdv = 2",
     "  UseLocalLock = TRUE",
     "  WriteCacheAfterPush = TRUE",
     "",
@@ -208,6 +238,20 @@ const readReportPath = (): string => {
 };
 
 const runSuite: Effect.Effect<void, SpecCheckError> = Effect.gen(function* () {
+  const lockRaw = yield* Effect.tryPromise({
+    try: () => readFile(resolve(LockFile), "utf8"),
+    catch: (failure) => new SpecCheckError({ detail: formatFailure(failure) }),
+  });
+  const lock = yield* Schema.decodeUnknownEffect(SpecLockJson)(lockRaw).pipe(
+    Effect.mapError((failure) => new SpecCheckError({ detail: formatFailure(failure) })),
+  );
+  const safetyMinByConfig = new Map(lock.safety.map((entry) => [entry.config, entry.min_states]));
+  const safetyMin = safetyMinByConfig.get("spec/BackendSync.cfg");
+  if (safetyMin === undefined) {
+    return yield* new SpecCheckError({
+      detail: "spec-lock.json missing safety entry for spec/BackendSync.cfg",
+    });
+  }
   const source = yield* Effect.tryPromise({
     try: () => readFile(resolve(SpecFile), "utf8"),
     catch: (failure) => new SpecCheckError({ detail: formatFailure(failure) }),
@@ -264,13 +308,24 @@ const runSuite: Effect.Effect<void, SpecCheckError> = Effect.gen(function* () {
     });
   }
 
+  const weakerExpectedByConfig = new Map(
+    lock.weaker.map((entry) => [entry.config, entry.expected_invariant]),
+  );
+  const noLockExpected = weakerExpectedByConfig.get("spec/BackendSyncNoLock.cfg");
+  const prePushExpected = weakerExpectedByConfig.get("spec/BackendSyncPrePushCache.cfg");
+  if (noLockExpected === undefined || prePushExpected === undefined) {
+    return yield* new SpecCheckError({
+      detail: "spec-lock.json missing required weaker entries",
+    });
+  }
+
   const report = {
     safety: [
       {
         config: "spec/BackendSync.cfg",
         status: safetyResult.status,
         distinct_states: safetyResult.distinct_states,
-        min_states: 500,
+        min_states: safetyMin,
         queue_empty: safetyResult.queue_empty,
         ...(safetyResult.reason === undefined ? {} : { reason: safetyResult.reason }),
       },
@@ -288,7 +343,7 @@ const runSuite: Effect.Effect<void, SpecCheckError> = Effect.gen(function* () {
       {
         config: "spec/BackendSyncNoLock.cfg",
         status: noLockResult.status,
-        expected_invariant: "ExclusiveCheckout",
+        expected_invariant: noLockExpected,
         violated_invariant: noLockResult.violated_invariant,
         trace_len: noLockResult.trace_len ?? 0,
         ...(noLockResult.reason === undefined ? {} : { reason: noLockResult.reason }),
@@ -296,7 +351,7 @@ const runSuite: Effect.Effect<void, SpecCheckError> = Effect.gen(function* () {
       {
         config: "spec/BackendSyncPrePushCache.cfg",
         status: prePushResult.status,
-        expected_invariant: "CacheNeverAheadOfRemote",
+        expected_invariant: prePushExpected,
         violated_invariant: prePushResult.violated_invariant,
         trace_len: prePushResult.trace_len ?? 0,
         ...(prePushResult.reason === undefined ? {} : { reason: prePushResult.reason }),
@@ -311,7 +366,14 @@ const runSuite: Effect.Effect<void, SpecCheckError> = Effect.gen(function* () {
     catch: (failure) => new SpecCheckError({ detail: formatFailure(failure) }),
   });
 
+  const lockFlipNames = new Set(lock.flips.map((entry) => entry.name));
+  const reportFlipNames = new Set(report.flips.map((entry) => entry.name));
+  const flipsAligned =
+    lockFlipNames.size === reportFlipNames.size &&
+    [...lockFlipNames].every((name) => reportFlipNames.has(name));
+
   const ok =
+    flipsAligned &&
     report.safety.every(
       (entry) =>
         entry.status === "checked" &&

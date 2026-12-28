@@ -1,7 +1,7 @@
-import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, rm, utimes, writeFile } from "node:fs/promises";
 import { hostname, tmpdir } from "node:os";
 import { join } from "node:path";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { assert, describe, it } from "@effect/vitest";
 import { Effect, Exit, Fiber, Ref, Schema } from "effect";
 import { runCli } from "../src/cli.mts";
@@ -17,7 +17,6 @@ const tgt = (alias: string, endpoint = "") => ({
   platform: "",
   supports_herdr: false,
 });
-
 const src = (
   name: string,
   direct_targets: ReadonlyArray<string>,
@@ -33,7 +32,6 @@ const src = (
   endpoint_overrides: {},
   fallback_bastion,
 });
-
 const v2 = (): Record<string, unknown> => ({
   version: 2,
   targets: [
@@ -42,16 +40,13 @@ const v2 = (): Record<string, unknown> => ({
   ],
   sources: { laptop: src("laptop", ["server"], "", "inventory_ssh_target") },
 });
-
 const setXdg = (b: string): void => {
   process.env["HOME"] = join(b, "h");
   process.env["XDG_CONFIG_HOME"] = join(b, "c");
   process.env["XDG_DATA_HOME"] = join(b, "d");
   process.env["XDG_STATE_HOME"] = join(b, "s");
 };
-
 const envKeys = ["HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "SC_REMOTE_SOURCE"];
-
 const withEnv = <A, E>(fn: (root: string) => Effect.Effect<A, E>): Effect.Effect<A, E> =>
   Effect.acquireUseRelease(
     Effect.tryPromise(() => mkdtemp(join(tmpdir(), "sc-r-"))).pipe(
@@ -76,7 +71,6 @@ const withEnv = <A, E>(fn: (root: string) => Effect.Effect<A, E>): Effect.Effect
         ),
       ),
   );
-
 const cli = (...args: ReadonlyArray<string>) =>
   Effect.gen(function* () {
     const out: Array<string> = [];
@@ -84,20 +78,17 @@ const cli = (...args: ReadonlyArray<string>) =>
     const code = yield* runCli(args, { stdout: (t) => out.push(t), stderr: (t) => err.push(t) });
     return { code, out: out.join(""), err: err.join("") };
   });
-
 const ok = (...args: ReadonlyArray<string>) =>
-  cli(...args).pipe(Effect.tap((r) => Effect.sync(() => assert.strictEqual(r.code, 0))));
-
+  cli(...args).pipe(Effect.tap((r) => Effect.sync(() => assert.strictEqual(r.code, 0, r.err))));
 const fail = (args: ReadonlyArray<string>, needle: string) =>
   cli(...args).pipe(
     Effect.tap((r) =>
       Effect.sync(() => {
-        assert.strictEqual(r.code, 2);
+        assert.strictEqual(r.code, 2, `got ${String(r.code)}: ${r.out}${r.err}`);
         assert.include(r.err, needle);
       }),
     ),
   );
-
 const names = (p: string) =>
   P.loadFleet(p).pipe(Effect.map((f) => f.targets.map((t) => t.alias).sort()));
 const git = (args: ReadonlyArray<string>, cwd?: string) =>
@@ -106,6 +97,14 @@ const git = (args: ReadonlyArray<string>, cwd?: string) =>
   );
 const put = (p: string, s: string, mode = 0o600) =>
   Effect.tryPromise(() => writeFile(p, s).then(() => chmod(p, mode))).pipe(Effect.orDie);
+const spawnBundle = (args: ReadonlyArray<string>, env = process.env) =>
+  new Promise<number>((resolve) => {
+    const child = spawn(join(process.cwd(), "dist", "sc-remote.mjs"), [...args], {
+      env,
+      stdio: "ignore",
+    });
+    child.on("close", (code) => resolve(code ?? 1));
+  });
 
 describe("sc-remote fleet and security contracts", () => {
   it.effect("migrates v2 manifest to v3 and routes via bastion", () =>
@@ -135,7 +134,7 @@ describe("sc-remote fleet and security contracts", () => {
     }),
   );
 
-  it.effect("manages hosts, routes, local-target protection, and secret guards", () =>
+  it.effect("manages hosts, routes, JS-key names, parser guards, and secret checks", () =>
     withEnv((root) =>
       Effect.gen(function* () {
         yield* ok("init", "--source", "laptop");
@@ -150,6 +149,18 @@ describe("sc-remote fleet and security contracts", () => {
         yield* fail(["host", "remove", "laptop"], "active local target");
         yield* ok("host", "remove", "srv");
         assert.deepStrictEqual(yield* names(P.localFleetPath()), ["laptop"]);
+        yield* fail(
+          ["host", "add", "db", "--endpoint", "a", "--role", "--no-sync"],
+          "expected one",
+        );
+        yield* ok("host", "add", "constructor", "--endpoint", "u@c.example");
+        yield* ok("sources", "add", "toString", "--local-target", "constructor");
+        assert.strictEqual(
+          D.routeKind(
+            yield* D.routeFor(yield* P.loadFleet(P.localFleetPath()), "toString", "constructor"),
+          ),
+          "local",
+        );
         const bad: ReadonlyArray<readonly [ReadonlyArray<string>, string]> = [
           [
             ["host", "add", "x", "--endpoint", "-----BEGIN OPENSSH PRIVATE KEY-----"],
@@ -176,51 +187,73 @@ describe("sc-remote fleet and security contracts", () => {
         yield* put(key, "fixture", 0o600);
         yield* ok("backend", "set", "git@example.com:o/r.git", "--ssh-key", key);
         assert.strictEqual((yield* P.loadSettings()).backend_ssh_key, key);
+        const explicit = join(root, "explicit.json");
+        const srcFleet = join(root, "src.json");
+        yield* ok("--fleet", explicit, "init", "--source", "laptop");
+        yield* ok("--fleet", srcFleet, "init", "--source", "laptop");
+        yield* put(P.settingsPath(), "{malformed-json");
+        yield* ok("--fleet", explicit, "host", "add", "solo", "--endpoint", "u@solo.example");
+        yield* ok("--fleet", explicit, "fleet", "import", srcFleet, "--force");
       }),
     ),
   );
 });
 
 describe("sc-remote backend sync protocol and Stage 1 twins", () => {
-  it.effect("bootstraps, clones, and replays concurrent remote updates", () =>
-    withEnv((root) =>
-      Effect.gen(function* () {
-        const remote = join(root, "remote.git");
-        const comp = join(root, "comp");
-        yield* git(["init", "--bare", "--initial-branch=main", remote]);
-        yield* ok("init", "--source", "laptop");
-        yield* ok("backend", "set", remote);
-        assert.include((yield* ok("sync")).out, "revision=");
-        yield* git(["clone", remote, comp]);
-        const raw = yield* Effect.tryPromise(() => readFile(join(comp, "fleet.json"), "utf8")).pipe(
-          Effect.orDie,
-        );
-        const cf = yield* D.fleetFromUnknown(
-          yield* Schema.decodeUnknownEffect(D.UnknownJsonSchema)(raw).pipe(Effect.orDie),
-        );
-        yield* P.saveFleet(join(comp, "fleet.json"), {
-          targets: [...cf.targets, tgt("db", "a@db.example")],
-          sources: cf.sources,
-        });
-        yield* git(["add", "fleet.json"], comp);
-        yield* git(
-          ["-c", "user.name=c", "-c", "user.email=c@localhost", "commit", "-m", "db"],
-          comp,
-        );
-        yield* git(["push"], comp);
-        yield* ok("host", "add", "srv", "--endpoint", "a@s.example");
-        const want = ["db", "laptop", "srv"];
-        assert.deepStrictEqual(yield* names(P.backendFleetPath()), want);
-        assert.deepStrictEqual(yield* names(P.localFleetPath()), want);
-        setXdg(join(root, "second"));
-        yield* ok("backend", "set", remote);
-        yield* ok("sync");
-        assert.deepStrictEqual(yield* names(P.backendFleetPath()), want);
-      }),
-    ),
+  it.effect(
+    "NoLostAckedWrite twin: bootstraps, replays push races, and keeps concurrent --no-sync adds",
+    () =>
+      withEnv((root) =>
+        Effect.gen(function* () {
+          const remote = join(root, "remote.git");
+          const comp = join(root, "comp");
+          yield* git(["init", "--bare", "--initial-branch=main", remote]);
+          yield* ok("init", "--source", "laptop");
+          yield* ok("backend", "set", remote);
+          assert.include((yield* ok("sync")).out, "revision=");
+          yield* git(["clone", remote, comp]);
+          const raw = yield* Effect.tryPromise(() =>
+            readFile(join(comp, "fleet.json"), "utf8"),
+          ).pipe(Effect.orDie);
+          const cf = yield* D.fleetFromUnknown(
+            yield* Schema.decodeUnknownEffect(D.UnknownJsonSchema)(raw).pipe(Effect.orDie),
+          );
+          yield* P.saveFleet(join(comp, "fleet.json"), {
+            targets: [...cf.targets, tgt("db", "a@db.example")],
+            sources: cf.sources,
+          });
+          yield* git(["add", "fleet.json"], comp);
+          yield* git(
+            ["-c", "user.name=c", "-c", "user.email=c@localhost", "commit", "-m", "db"],
+            comp,
+          );
+          yield* git(["push"], comp);
+          yield* ok("host", "add", "srv", "--endpoint", "a@s.example");
+          const want = ["db", "laptop", "srv"];
+          const remoteDoc = (yield* git(["show", "HEAD:fleet.json"], remote)).stdout;
+          const remoteFleet = yield* D.fleetFromUnknown(
+            yield* Schema.decodeUnknownEffect(D.UnknownJsonSchema)(remoteDoc).pipe(Effect.orDie),
+          );
+          assert.deepStrictEqual(remoteFleet.targets.map((t) => t.alias).sort(), want);
+          assert.deepStrictEqual(yield* names(P.backendFleetPath()), want);
+          assert.deepStrictEqual(yield* names(P.localFleetPath()), want);
+          const codes = yield* Effect.tryPromise(() =>
+            Promise.all([
+              spawnBundle(["host", "add", "a1", "--endpoint", "u@a1.example", "--no-sync"]),
+              spawnBundle(["host", "add", "a2", "--endpoint", "u@a2.example", "--no-sync"]),
+            ]),
+          ).pipe(Effect.orDie);
+          assert.deepStrictEqual(codes, [0, 0]);
+          assert.deepStrictEqual(yield* names(P.backendFleetPath()), [...want, "a1", "a2"].sort());
+          setXdg(join(root, "second"));
+          yield* ok("backend", "set", remote);
+          yield* ok("sync");
+          assert.deepStrictEqual(yield* names(P.backendFleetPath()), want);
+        }),
+      ),
   );
 
-  it.live("ExclusiveCheckout twin: serializes concurrent lockers and reclaims dead PID lock", () =>
+  it.live("ExclusiveCheckout twin: serializes lockers and recovers dead/empty/reclaim locks", () =>
     withEnv((root) =>
       Effect.gen(function* () {
         yield* Effect.tryPromise(() => mkdir(join(root, "s"), { recursive: true })).pipe(
@@ -241,16 +274,33 @@ describe("sc-remote backend sync protocol and Stage 1 twins", () => {
         yield* Fiber.join(f1);
         yield* Fiber.join(f2);
         assert.strictEqual(yield* Ref.get(peak), 1);
-        const stale = JSON.stringify({
-          pid: 999999,
-          startedAt: Date.now(),
-          host: hostname(),
-          nonce: "d",
-        });
-        yield* put(lock, stale);
+        const mkLock = (pid: number, startedAt: number, nonce: string) =>
+          JSON.stringify({ pid, startedAt, host: hostname(), nonce });
+        yield* put(lock, mkLock(process.pid, Date.now() - 120_000, "live"));
+        assert.isTrue(
+          Exit.isFailure(
+            yield* Effect.exit(
+              withBackendLock(lock, Effect.succeed("bad"), { timeoutMs: 80, staleTtlMs: 10 }),
+            ),
+          ),
+        );
+        yield* put(lock, mkLock(999999, Date.now(), "dead"));
         assert.strictEqual(
           yield* withBackendLock(lock, Effect.succeed("ok"), { timeoutMs: 2_000 }),
           "ok",
+        );
+        const old = new Date(Date.now() - 10_000);
+        yield* put(lock, "");
+        yield* Effect.tryPromise(() => utimes(lock, old, old)).pipe(Effect.orDie);
+        assert.strictEqual(
+          yield* withBackendLock(lock, Effect.succeed("empty-ok"), { timeoutMs: 2_000 }),
+          "empty-ok",
+        );
+        yield* put(lock, mkLock(999999, Date.now(), "dead2"));
+        yield* put(`${lock}.reclaim`, mkLock(999998, Date.now(), "reclaim"));
+        assert.strictEqual(
+          yield* withBackendLock(lock, Effect.succeed("reclaim-ok"), { timeoutMs: 2_000 }),
+          "reclaim-ok",
         );
       }),
     ),
@@ -274,14 +324,18 @@ describe("sc-remote backend sync protocol and Stage 1 twins", () => {
       ),
   );
 
-  it.effect("preserves binary stdin, exit code, and SSH quoting through bundle", () =>
+  it.effect("preserves binary stdin, remainder flags, signals, spawn errors, and quoting", () =>
     withEnv((root) =>
       Effect.gen(function* () {
         const b = join(process.cwd(), "dist", "sc-remote.mjs");
         const bin = join(root, "bin");
         yield* Effect.tryPromise(() => mkdir(bin, { recursive: true })).pipe(Effect.orDie);
         yield* put(join(bin, "ssh"), "#!/bin/sh\nprintf '%s\\n' \"$@\"\n", 0o755);
-        const env = { ...process.env, PATH: `${bin}:${process.env["PATH"] ?? ""}` };
+        const env = {
+          ...process.env,
+          PATH: `${bin}:${process.env["PATH"] ?? ""}`,
+          SHELL: "/bin/sh",
+        };
         const run = (args: ReadonlyArray<string>, input?: Buffer) =>
           spawnSync(b, args, { env, input });
         const blob = Buffer.from([...Array.from({ length: 256 }, (_, i) => i), 0, 255, 13, 10]);
@@ -299,6 +353,18 @@ describe("sc-remote backend sync protocol and Stage 1 twins", () => {
           run(["run", "laptop", "--", process.execPath, "-e", "process.exit(37)"]).status,
           37,
         );
+        assert.strictEqual(run(["run", "laptop", "--", ""]).status, 2);
+        assert.strictEqual(
+          run(["run", "laptop", "--", "/bin/sh", "-c", "kill -TERM $$"]).status,
+          241,
+        );
+        assert.strictEqual(
+          run(["shell", "laptop"], Buffer.from("kill -TERM $$\n")).signal,
+          "SIGTERM",
+        );
+        assert.strictEqual(run(["run", "laptop", "/bin/echo", "-h"]).stdout.toString(), "-h\n");
+        assert.include(run(["run", "laptop", "echo", "--help"]).stdout.toString(), "Usage: echo");
+        assert.include(run(["run", "--help"]).stdout.toString(), "usage: sc-remote run");
         assert.include(
           run(["run", "srv", "--", "echo", "a b", "it's"]).stdout.toString("utf8"),
           "echo 'a b' 'it'\"'\"'s'",

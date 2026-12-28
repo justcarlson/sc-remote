@@ -195,7 +195,7 @@ const remoteBranchExists = (checkout: string, branch: string): Effect.Effect<boo
 export const persistLocalCacheAfterPush = (fleet: FleetConfig): Effect.Effect<void, UserError> =>
   saveFleet(localFleetPath(), fleet);
 
-const syncBackendUnlocked = (
+export const syncBackendUnlocked = (
   message = "Update fleet state",
 ): Effect.Effect<SyncResult, UserError> =>
   Effect.gen(function* () {
@@ -438,83 +438,105 @@ const makeAttemptMachine = (
   });
 };
 
+const mutateSyncedBackendUnlocked = (
+  message: string,
+  operation: (fleet: FleetConfig) => Effect.Effect<FleetConfig, UserError>,
+  attempts = 3,
+): Effect.Effect<FleetConfig, UserError> =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const settings = yield* loadSettings();
+      const checkout = yield* ensureBackendCheckout(settings);
+      yield* copyLocalFleetIntoEmptyBackend(checkout);
+      yield* syncBackendUnlocked("Synchronize fleet state");
+      const branch = yield* gitBranch(backendDir());
+      const machine = makeAttemptMachine(operation);
+      const actor = yield* createEffectActor(machine, {
+        input: {
+          checkout: backendDir(),
+          branch,
+          message,
+          maxAttempts: attempts,
+        },
+      });
+      const settled = yield* waitFor(
+        actor,
+        (snapshot) => snapshot.matches("done") || snapshot.matches("failed"),
+      ).pipe(Effect.mapError((failure) => new UserError({ message: errorMessage(failure) })));
+      if (settled.matches("failed") || settled.context.updated === undefined) {
+        return yield* new UserError({
+          message: settled.context.failureMessage ?? "backend mutation failed",
+        });
+      }
+      return settled.context.updated as FleetConfig;
+    }),
+  );
+
 export const mutateSyncedBackend = (
   message: string,
   operation: (fleet: FleetConfig) => Effect.Effect<FleetConfig, UserError>,
   attempts = 3,
 ): Effect.Effect<FleetConfig, UserError> =>
-  withBackendLock(
-    backendLockPath(),
-    Effect.scoped(
-      Effect.gen(function* () {
-        const settings = yield* loadSettings();
-        const checkout = yield* ensureBackendCheckout(settings);
-        yield* copyLocalFleetIntoEmptyBackend(checkout);
-        yield* syncBackendUnlocked("Synchronize fleet state");
-        const branch = yield* gitBranch(backendDir());
-        const machine = makeAttemptMachine(operation);
-        const actor = yield* createEffectActor(machine, {
-          input: {
-            checkout: backendDir(),
-            branch,
-            message,
-            maxAttempts: attempts,
-          },
-        });
-        const settled = yield* waitFor(
-          actor,
-          (snapshot) => snapshot.matches("done") || snapshot.matches("failed"),
-        ).pipe(Effect.mapError((failure) => new UserError({ message: errorMessage(failure) })));
-        if (settled.matches("failed") || settled.context.updated === undefined) {
-          return yield* new UserError({
-            message: settled.context.failureMessage ?? "backend mutation failed",
-          });
-        }
-        return settled.context.updated as FleetConfig;
-      }),
-    ),
-  );
+  withBackendLock(backendLockPath(), mutateSyncedBackendUnlocked(message, operation, attempts));
+
+export const prepareMutationUnlocked = (
+  settings: Settings,
+  shouldSync: boolean,
+): Effect.Effect<string, UserError> =>
+  Effect.gen(function* () {
+    if (settings.backend_url.length === 0) {
+      return localFleetPath();
+    }
+    if (shouldSync) {
+      yield* syncBackendUnlocked("Synchronize fleet state");
+    } else {
+      const checkout = yield* ensureBackendCheckout(settings);
+      yield* copyLocalFleetIntoEmptyBackend(checkout);
+    }
+    return backendFleetPath();
+  });
 
 export const prepareMutation = (
   explicit: string | undefined,
   shouldSync: boolean,
 ): Effect.Effect<string, UserError> =>
-  Effect.gen(function* () {
-    if (explicit !== undefined) {
-      return expandHome(explicit);
-    }
-    const settings = yield* loadSettings();
-    if (settings.backend_url.length === 0) {
-      return localFleetPath();
-    }
-    if (shouldSync) {
-      yield* syncBackend("Synchronize fleet state");
-    } else {
-      yield* withBackendLock(
+  explicit !== undefined
+    ? Effect.succeed(expandHome(explicit))
+    : withBackendLock(
         backendLockPath(),
         Effect.gen(function* () {
-          const checkout = yield* ensureBackendCheckout(settings);
-          yield* copyLocalFleetIntoEmptyBackend(checkout);
+          const settings = yield* loadSettings();
+          return yield* prepareMutationUnlocked(settings, shouldSync);
         }),
       );
-    }
-    return backendFleetPath();
-  });
 
 export const mutateFleet = (
   explicit: string | undefined,
   shouldSync: boolean,
   message: string,
   operation: (fleet: FleetConfig) => Effect.Effect<FleetConfig, UserError>,
-): Effect.Effect<FleetConfig, UserError> =>
-  Effect.gen(function* () {
-    const settings = yield* loadSettings();
-    if (explicit === undefined && settings.backend_url.length > 0 && shouldSync) {
-      return yield* mutateSyncedBackend(message, operation);
-    }
-    const path = yield* prepareMutation(explicit, shouldSync);
-    const fleet = yield* loadFleet(path);
-    const updated = yield* operation(fleet);
-    yield* saveFleet(path, updated);
-    return updated;
-  });
+): Effect.Effect<FleetConfig, UserError> => {
+  if (explicit !== undefined) {
+    const path = expandHome(explicit);
+    return Effect.gen(function* () {
+      const fleet = yield* loadFleet(path);
+      const updated = yield* operation(fleet);
+      yield* saveFleet(path, updated);
+      return updated;
+    });
+  }
+  return withBackendLock(
+    backendLockPath(),
+    Effect.gen(function* () {
+      const settings = yield* loadSettings();
+      if (settings.backend_url.length > 0 && shouldSync) {
+        return yield* mutateSyncedBackendUnlocked(message, operation);
+      }
+      const path = yield* prepareMutationUnlocked(settings, shouldSync);
+      const fleet = yield* loadFleet(path);
+      const updated = yield* operation(fleet);
+      yield* saveFleet(path, updated);
+      return updated;
+    }),
+  );
+};
