@@ -22,6 +22,7 @@ import noRawErrorThrow from "./oxlint-plugin-executor/rules/no-raw-error-throw.j
 import noRedundantPrimitiveCast from "./oxlint-plugin-executor/rules/no-redundant-primitive-cast.js";
 import noRedundantErrorFactory from "./oxlint-plugin-executor/rules/no-redundant-error-factory.js";
 import noSchemaClass from "./oxlint-plugin-executor/rules/no-schema-class.js";
+import noStateGuardBranching from "./oxlint-plugin-executor/rules/no-state-guard-branching.js";
 import noSwitchStatement from "./oxlint-plugin-executor/rules/no-switch-statement.js";
 import noTsNocheck from "./oxlint-plugin-executor/rules/no-ts-nocheck.js";
 import noTryCatchOrThrow from "./oxlint-plugin-executor/rules/no-try-catch-or-throw.js";
@@ -67,6 +68,7 @@ export default {
     "no-redundant-primitive-cast": noRedundantPrimitiveCast,
     "no-redundant-error-factory": noRedundantErrorFactory,
     "no-schema-class": noSchemaClass,
+    "no-state-guard-branching": noStateGuardBranching,
     "no-switch-statement": noSwitchStatement,
     "no-try-catch-or-throw": noTryCatchOrThrow,
     "no-unknown-error-message": noUnknownErrorMessage,

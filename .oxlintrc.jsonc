@@ -22,6 +22,7 @@
     "executor/no-redundant-primitive-cast": "error",
     "executor/no-redundant-error-factory": "error",
     "executor/no-schema-class": "error",
+    "executor/no-state-guard-branching": "error",
     "executor/no-switch-statement": "error",
     "executor/no-ts-nocheck": "error",
     "executor/no-try-catch-or-throw": "error",
